@@ -42,7 +42,8 @@ set(gufo_pr_targets
   inkling2_text_test loom_package_test loom_runner_logits_test minimax_h3_runtime_test
   minimax_h3_sampling_test qwen27b_continuation_identity_test qwen27b_continuation_layout_test
   qwen27b_prefill_groups_test qwen38_flash_next_config_test qwen38_flash_next_continuation_identity_test
-  qwen38_flash_next_continuation_layout_test qwen38_flash_next_mtp_sampling_test
+  qwen38_flash_next_continuation_layout_test qwen38_flash_next_mtp_depth_test
+  qwen38_flash_next_mtp_sampling_test
   qwen38_flash_next_probe_test qwen38_flash_next_rope_scaling_test qwen38_flash_next_runner_options_test
   qwen3_asr_audio_api_test qwen3_asr_config_test qwen3_asr_decode_test qwen3_reranker_probe_test
   qwen3_reranker_prompt_test qwen3_tts_audio_api_test qwen3_tts_config_test
@@ -64,12 +65,12 @@ endif()
 list(REMOVE_ITEM gufo_pr_tests
   ds4_chat_template_test ds4_cli_test ds4_sampling_test inkling2_policy_test
   inkling2_probe_test inkling2_text_test qwen38_flash_next_config_test qwen38_flash_next_continuation_layout_test
-  qwen38_flash_next_mtp_sampling_test qwen38_flash_next_probe_test qwen38_flash_next_rope_scaling_test
+  qwen38_flash_next_mtp_depth_test qwen38_flash_next_mtp_sampling_test qwen38_flash_next_probe_test qwen38_flash_next_rope_scaling_test
   qwen38_flash_next_runner_options_test qwen3_reranker_probe_test qwen3_reranker_prompt_test)
 list(APPEND gufo_pr_tests
   "ds4\.template" "ds4\.cli" "ds4\.sampling" "inkling2\.policy" "inkling2\.probe"
   "inkling2\.text" "qwen38_flash_next\.config" "qwen38_flash_next\.continuation_layout"
-  "qwen38_flash_next\.mtp_sampling" "qwen38_flash_next\.probe" "qwen38_flash_next\.rope_scaling"
+  "qwen38_flash_next\.mtp_depth" "qwen38_flash_next\.mtp_sampling" "qwen38_flash_next\.probe" "qwen38_flash_next\.rope_scaling"
   "qwen38_flash_next\.runner_options" "qwen3_reranker\.probe" "qwen3_reranker\.prompt")
 # END GENERATED MODEL CTEST OVERRIDES
 list(APPEND gufo_pr_tests
