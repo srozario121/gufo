@@ -45,8 +45,7 @@ struct Model::Impl {
 };
 Model::Model() : impl_(std::make_unique<Impl>()) {}
 Model::~Model() = default;
-std::unique_ptr<Model> Model::Load(const std::string& path,
-                                   unsigned context) {
+std::unique_ptr<Model> Model::Load(const std::string& path, unsigned context) {
   auto model = std::unique_ptr<Model>(new Model);
   auto& m = *model->impl_;
   std::string error;

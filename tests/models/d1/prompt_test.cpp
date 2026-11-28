@@ -190,17 +190,15 @@ int main() {
     Require(noul.readout.size() == 2 && noul.readout[0] == std::vector{f.yes} &&
                 noul.readout[1] == std::vector{f.no},
             "noul readout keeps only single-token forms");
-    auto criteria = d::ParseQuestion(
-        tok, "c",
-        Parse(R"({"type":"noul","instructions":"Q",
+    auto criteria =
+        d::ParseQuestion(tok, "c", Parse(R"({"type":"noul","instructions":"Q",
                   "criteria":{"true":"fine","false":null}})"));
-    Require(criteria.body ==
-                "Q\nYes: fine\nNo: None\n\nReply with yes or no only.",
-            "noul criteria body");
+    Require(
+        criteria.body == "Q\nYes: fine\nNo: None\n\nReply with yes or no only.",
+        "noul criteria body");
 
     auto score = d::ParseQuestion(
-        tok, "s",
-        Parse(R"({"type":"score","instructions":"Rate",
+        tok, "s", Parse(R"({"type":"score","instructions":"Rate",
                   "criteria":["low","high"]})"));
     Require(score.body ==
                 "Rate\n\n0 low\n1 high\n\nReply with a single digit 0-1 only.",
@@ -211,11 +209,11 @@ int main() {
             "score readout");
 
     auto choice = d::ParseQuestion(
-        tok, "pick",
-        Parse(R"({"type":"choice","instructions":"Which?",
+        tok, "pick", Parse(R"({"type":"choice","instructions":"Which?",
                   "criteria":{"A":"left","B":null}})"));
-    Require(choice.body == "Which?\n\nOptions:\nA left\nB B\n\n"
-                           "Reply with the option code only.",
+    Require(choice.body ==
+                "Which?\n\nOptions:\nA left\nB B\n\n"
+                "Reply with the option code only.",
             "choice body");
     Require(choice.labels == std::vector<std::string>{"A", "B"} &&
                 choice.readout ==

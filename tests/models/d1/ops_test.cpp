@@ -1,3 +1,5 @@
+#include "src/models/d1/lfm3/hip/ops.hpp"
+
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -5,8 +7,6 @@
 #include <iostream>
 #include <stdexcept>
 #include <vector>
-
-#include "src/models/d1/lfm3/hip/ops.hpp"
 void Check(hipError_t s) {
   if (s != hipSuccess)
     throw std::runtime_error(hipGetErrorString(s));
