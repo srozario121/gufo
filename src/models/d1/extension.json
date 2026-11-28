@@ -1,0 +1,77 @@
+{
+  "schema": 1,
+  "name": "d1",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.0",
+  "entry": "d1_register",
+  "registration_target": "gufo_d1",
+  "depends": [],
+  "platforms": [
+    "linux"
+  ],
+  "providers": [
+    {
+      "id": "d1-omni-2b",
+      "capability": "decision",
+      "keys": [
+        "gguf:lfm3"
+      ],
+      "model_ids": [
+        "d1-omni-2b"
+      ],
+      "target": "gufo_d1_hip",
+      "entry": "d1_provider_register"
+    }
+  ],
+  "targets": {
+    "gufo_d1": {
+      "requires": []
+    },
+    "gufo_d1_hip": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.h",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/",
+      "functional/",
+      "tools/",
+      "fixtures/"
+    ]
+  },
+  "docs": {
+    "title": "d1-Omni-2B",
+    "inputs": "Q8_0 GGUF; text decisions",
+    "guide": "docs/models/d1-omni-2b.md"
+  },
+  "tests": [
+    {
+      "target": "d1_contract_test",
+      "ctest": "d1\\.contract",
+      "check_pr": true
+    },
+    {
+      "target": "d1_lfm3_config_test",
+      "ctest": "d1\\.lfm3_config",
+      "check_pr": true
+    },
+    {
+      "target": "d1_prompt_test",
+      "ctest": "d1\\.prompt",
+      "check_pr": true
+    }
+  ],
+  "test_labels": [
+    "d1"
+  ],
+  "functional": "functional/"
+}

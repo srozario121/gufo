@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "name": "d1",
+  "target": "gufo_d1",
+  "kind": "static",
+  "purpose": "d1-Omni-2B text decisions: the LFM3 backbone (CPU configuration, weights and tokenizer; ROCm engine and operators), the d1 prompt, question packing and readout, and the decision provider.",
+  "consumers": []
+}

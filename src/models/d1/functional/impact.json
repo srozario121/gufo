@@ -1,0 +1,21 @@
+{
+  "rules": [
+    {
+      "id": "decision-d1",
+      "priority": 10,
+      "paths": [
+        "src/models/d1/**",
+        "tests/models/d1/**",
+        "tools/d1/**",
+        "tests/functional/d1.py",
+        "tests/functional/d1_packed.py"
+      ],
+      "profiles": [],
+      "affects": [],
+      "obligations": [
+        "Run d1's CPU and gfx1151 operator tests, tests/functional/d1.py, d1_packed.py and the tools/d1 teacher; text suites do not qualify it."
+      ],
+      "ignored": false
+    }
+  ]
+}

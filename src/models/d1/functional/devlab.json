@@ -1,0 +1,16 @@
+{
+  "rules": [
+    {
+      "id": "decision-d1",
+      "priority": 20,
+      "paths": [
+        "src/models/d1/**",
+        "tests/models/d1/**",
+        "tools/d1/**",
+        "tests/functional/d1.py",
+        "tests/functional/d1_packed.py"
+      ],
+      "owners": []
+    }
+  ]
+}
