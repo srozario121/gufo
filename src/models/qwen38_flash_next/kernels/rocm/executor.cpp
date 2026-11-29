@@ -16,6 +16,7 @@
 #include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/families/qwen/draft_vocab/draft_vocab.hpp>
 #include <gufo/ext/platform/pages.hpp>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -1045,6 +1046,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->model_ = &model;
   e->ngram_ = ngram;
   e->options_ = options;
+  if (!DecodeSwitchesFromEnvironment(&e->decode_switches_, error_msg))
+    return nullptr;
   e->options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);
   e->narrow_batch_ =
       options.narrow_batch == 0
@@ -1380,11 +1383,21 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // first pass reads the scratch.
   if (!Check(hipDeviceSynchronize(), "executor init", error_msg))
     return nullptr;
+  // Calibrate even when the overlap is switched off, so startup runs the
+  // same passes (the first grows the GEMM tier's arena); only the chosen
+  // layout is then forced serial.
   if (!e->CalibrateDecodeOverlap(error_msg))
     return nullptr;
+  const bool calibrated = e->decode_overlap_;
+  if (e->decode_switches_.disable_overlap)
+    e->decode_overlap_ = false;
+  std::cerr << DecodeSwitchesLine(e->decode_switches_, calibrated,
+                                  e->decode_overlap_)
+            << '\n';
   // The weight prefetch adds cross-stream dependencies of the same kind as
   // the shared-expert overlap; where those cost more than the overlap saves
-  // (issue #1107), the prefetch would too.
+  // (issue #1107), the prefetch would too. GUFO_DISABLE_DECODE_OVERLAP turns
+  // it off with the overlap, so decode passes run on a single stream.
   e->decode_prefetch_ = e->decode_overlap_;
   return e;
 }
@@ -4479,8 +4492,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // Decode-sized batches replay as graphs; a pooling backlog (the first
   // batch past the budget) needs the wider eager grid.
   const std::uint32_t graph_pool_grid = n / std::max(c.compress_ratio, 1u) + 1;
-  const bool graph = !prefill_phase && n <= kVecBatch &&
-                     pool_grid <= graph_pool_grid &&
+  // GUFO_DISABLE_DECODE_GRAPHS runs them eagerly (decode_switches.hpp).
+  const bool graph = !decode_switches_.disable_graphs && !prefill_phase &&
+                     n <= kVecBatch && pool_grid <= graph_pool_grid &&
                      session.position_ >= session.VisionLayout().PrefixLength();
   const std::uint64_t key = static_cast<std::uint64_t>(n) |
                             (static_cast<std::uint64_t>(n_logits) << 16) |
