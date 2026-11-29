@@ -463,6 +463,25 @@ GUFO_DISPATCH_TELEMETRY=1 ./build/gpu-test/gufo-kernel-bench ...
 Telemetry is diagnostic JSONL. It records semantic dispatch decisions and
 must not contain prompts, tokens, model paths, or machine identity.
 
+### Qwen3.8 Flash-Next decode graph and overlap switches
+
+```sh
+GUFO_DISABLE_DECODE_GRAPHS=1 ./result/bin/gufo serve ...   # no decode graphs
+GUFO_DISABLE_DECODE_OVERLAP=1 ./result/bin/gufo serve ...  # no side stream
+```
+
+Diagnostic switches for the Flash-Next target passes of at most eight rows
+(decode and MTP verification), read once when the executor is created
+(`src/models/qwen38_flash_next/decode_switches.hpp`).
+`GUFO_DISABLE_DECODE_GRAPHS=1` runs those passes eagerly: none is captured or
+replayed (MTP draft-head graphs are unchanged).
+`GUFO_DISABLE_DECODE_OVERLAP=1` keeps their shared expert on the main stream,
+so no capture forks a second stream; the overlap is still calibrated at
+startup. Unset or `0` changes nothing; any other value refuses to load. Each
+executor prints one `[decode-switches]` line to stderr with the active values
+and the calibrated and used overlap layouts. The outputs are exact either way
+(`qwen38_flash_next.decode_switch_session`); only speed changes.
+
 ### Qwen3.8 Flash-Next non-blocking compute streams
 
 The executor's `stream_` and `side_stream_`
@@ -471,15 +490,9 @@ are `hipStreamNonBlocking`, like the snapshot, transfer, vision and upload
 streams. On a blocking stream every launch, memset and copy checks the legacy
 null stream (`hip::Device::WaitActiveStreams`) and enqueues a marker waiting on
 its last command while that is unretired: about 11 ms per eager wide-verify
-cycle. Audited for the v0.34.0 vocab-trim build (`7bc5a4fa`); every other
-`hipStreamCreate` on the Flash-Next serving path (the snapshot transfer
-streams, `SnapshotTransfer`, `TransferPool`, `weight_upload`, the vendored
-MMQ streams) was already non-blocking. The plain `hipStreamCreate` in
-`src/models/qwen/hip/mtp` and `src/models/qwen/hip/dflash` belongs to other
-Qwen models and is not on this path. The kernels, their order and their
-results are unchanged; only the implicit ordering against the null stream is
-gone, so every null-stream use the compute streams depend on is ordered
-explicitly. The audit:
+cycle. The kernels, their order and their results are unchanged; only the
+implicit ordering against the null stream is gone, so every null-stream use
+the compute streams depend on is ordered explicitly. The audit:
 
 - `Alloc`'s zero fill (`hipMemset` on the null stream) runs only in
   `Executor::Create` and `Executor::CreateSession`. Create now synchronizes the
@@ -500,24 +513,17 @@ explicitly. The audit:
   the snapshot transfer streams.
 - Model load (`device_model.cpp`: tail-margin `hipMemsetAsync(..., nullptr)`,
   `hipMemcpy`/`hipMemcpy2D`/`hipMemset` fallbacks, the null-stream weight
-  conversions (`ExpandQ8_0`, `NarrowActivations`), the trimmed head's
-  `hipMemset`, id-map uploads and `GatherRows(..., nullptr)`, the
-  skip-scored list's `hipMemcpy`) runs before `Executor::Create`
-  (`Model::LoadHeadTrim` and `SetDraftVocab` precede it in `engine.cpp`) and
-  is fenced by the load's own device synchronizes, and again by Create's.
-  No kernel wrapper is called with a null stream outside model load.
+  conversions, the trimmed head's fills and gather, the skip-scored list) runs
+  before `Executor::Create` and is fenced by the load's own device
+  synchronizes, and again by Create's.
 - Non-pool `hipFree` (rollback trimming, penalty growth, destructors)
   synchronizes every stream whatever its flags. Pool frees and the snapshot
   and transfer streams were already non-blocking and ordered by events and
   explicit synchronizes, as are the continuation adapter's copies (it
   synchronizes `Executor::stream()`).
-- Every kernel launch, async copy and memset in the serving passes
-  (`executor.cpp`, `batch.cpp`, `runner.cpp`, the trimmed head's fallback and
-  tier-2 paths, the draft table's `hipMemcpyAsync`/`hipMemsetD32Async`) takes
+- Every kernel launch, async copy and memset in the serving passes takes
   `stream_`, or `side_stream_` inside the event fork and join; none passes the
-  null stream. `DenseF16SsmGemm`'s `z_stream = nullptr` default means no
-  second stream, not the null stream. hipBLAS is bound to `stream_` with
-  `hipblasSetStream`.
+  null stream. hipBLAS is bound to `stream_` with `hipblasSetStream`.
 
 `qwen38_flash_next.wide_verification` and `qwen38_flash_next.decode_graph`
 check both streams' flags with `hipStreamGetFlags`.

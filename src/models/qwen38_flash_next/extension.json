@@ -266,6 +266,12 @@
       "ctest": "qwen38_flash_next\\.mtp_depth",
       "check_pr": true,
       "windows_build": true
+    },
+    {
+      "target": "qwen38_flash_next_decode_switches_test",
+      "ctest": "qwen38_flash_next\\.decode_switches",
+      "check_pr": true,
+      "windows_build": false
     }
   ],
   "test_labels": [
