@@ -25,4 +25,9 @@ if (ENGINE_ENABLE_HIP AND TARGET gufo_d1_hip)
   # Causal backbone logits on the GPU against the FP32 CPU oracle.
   add_executable(d1_lfm3_probe EXCLUDE_FROM_ALL lfm3_probe.cpp)
   target_link_libraries(d1_lfm3_probe PRIVATE gufo_d1_reference gufo_d1_hip)
+  # gufo_d1_hip links hip::host privately, so the GPU tests and probes take
+  # it themselves for the HIP platform definitions and runtime API.
+  foreach(target d1_ops_test d1_lfm3_ops_test d1_forward_probe d1_lfm3_probe)
+    target_link_libraries(${target} PRIVATE hip::host)
+  endforeach()
 endif()
