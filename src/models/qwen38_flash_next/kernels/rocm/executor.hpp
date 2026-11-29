@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
+#include "src/models/qwen38_flash_next/decode_switches.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/blaslt.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
@@ -1079,6 +1080,9 @@ private:
   /// whole shared expert takes (issue #1107). Create measures both layouts
   /// (CalibrateDecodeOverlap). Wide and prefill passes always overlap.
   bool decode_overlap_{false};
+  /// GUFO_DISABLE_DECODE_GRAPHS / GUFO_DISABLE_DECODE_OVERLAP, read once in
+  /// Create (decode_switches.hpp). Both off unless set to "1".
+  DecodeSwitches decode_switches_;
   /// True only while Run records a graph. Overlapped launches check capture
   /// membership at the fork; eager/replay tests separately check the results.
   /// False on replay, which executes no host dispatch or membership queries.
