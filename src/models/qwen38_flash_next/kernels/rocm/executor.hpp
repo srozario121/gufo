@@ -719,6 +719,16 @@ public:
   [[nodiscard]] std::uint32_t max_speculative() const noexcept {
     return options_.max_speculative;
   }
+  /// The most rows one Forward(kVerify) pass takes (item 94, the 9-row
+  /// jump). A chain of 9..kWide16Rows rows verifies in one pass at the
+  /// decode arithmetic: the projections read their weights once for every
+  /// row, while attention, GatedDeltaNet and PLE run as consecutive segments
+  /// of at most eight rows, as ForwardWide's do. max_speculative() when
+  /// GUFO_DISABLE_WIDE16=1, without MTP, or below an eight-row verifier.
+  [[nodiscard]] std::uint32_t max_verify_rows() const noexcept {
+    return verify_rows_;
+  }
+  static constexpr std::uint32_t kWide16Rows = 16;
   [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
 
 private:
@@ -1080,9 +1090,13 @@ private:
   /// whole shared expert takes (issue #1107). Create measures both layouts
   /// (CalibrateDecodeOverlap). Wide and prefill passes always overlap.
   bool decode_overlap_{false};
-  /// GUFO_DISABLE_DECODE_GRAPHS / GUFO_DISABLE_DECODE_OVERLAP, read once in
-  /// Create (decode_switches.hpp). Both off unless set to "1".
+  /// GUFO_DISABLE_DECODE_GRAPHS / GUFO_DISABLE_DECODE_OVERLAP /
+  /// GUFO_DISABLE_WIDE16, read once in Create (decode_switches.hpp). All off
+  /// unless set to "1".
   DecodeSwitches decode_switches_;
+  /// max_verify_rows(), fixed in Create: the vector scratch (Q8_1 rows,
+  /// verification logits) is sized for it.
+  std::uint32_t verify_rows_{1};
   /// True only while Run records a graph. Overlapped launches check capture
   /// membership at the fork; eager/replay tests separately check the results.
   /// False on replay, which executes no host dispatch or membership queries.

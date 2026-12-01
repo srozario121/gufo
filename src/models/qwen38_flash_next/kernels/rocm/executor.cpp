@@ -107,8 +107,20 @@ struct PrefillPhase {
   }
   ~PrefillPhase() { prefill_phase = previous; }
 };
+// The widest batch the vector (decode) routes take. kVecBatch everywhere
+// except inside a Forward(kVerify) pass of 9..kWide16Rows rows (item 94),
+// which widens it for that pass only: every other route, and every pass of
+// at most eight rows, keeps the eight-row limit and its exact dispatch.
+thread_local std::uint32_t vector_rows = kVecBatch;
+struct VectorWidth {
+  std::uint32_t previous;
+  explicit VectorWidth(std::uint32_t rows) : previous(vector_rows) {
+    vector_rows = rows;
+  }
+  ~VectorWidth() { vector_rows = previous; }
+};
 bool MatrixRows(std::uint32_t rows) {
-  return prefill_phase || rows > kVecBatch;
+  return prefill_phase || rows > vector_rows;
 }
 bool ExpertMatrixRows(std::uint32_t rows) {
   return prefill_phase || rows > 4 * kVecBatch;
@@ -1078,6 +1090,14 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->options_.max_speculative = std::clamp<std::uint32_t>(
       options.max_speculative, 1,
       std::min(e->options_.max_logit_rows, kMaxRollbackRows + 1));
+  // One Forward verifies up to kWide16Rows rows only past a full eight-row
+  // verifier, where longer chains would otherwise verify wide.
+  e->verify_rows_ =
+      !e->decode_switches_.disable_wide16 && model.has_mtp() &&
+              e->options_.max_speculative == kMaxRollbackRows + 1 &&
+              e->narrow_batch_ >= kWide16Rows
+          ? kWide16Rows
+          : e->options_.max_speculative;
   if (qfn_mmq_init(0) != 0) {
     AssignError(error_msg, "quantized GEMM tier initialization failed");
     return nullptr;
@@ -1179,17 +1199,16 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   auto& a = e->allocations_;
   Scratch& s = e->s_;
   auto f32 = [&](std::size_t n) { return Alloc<float>(a, n, error_msg); };
+  // The vector routes' Q8_1 rows: eight, or a 9-16-row verification's.
+  const int q8_rows = static_cast<int>(std::max(kVecBatch, e->verify_rows_));
   for (void*& slot : s.x_q8) {
     slot = Alloc<std::uint8_t>(
-        a,
-        qfn_mmq_q8_1_bytes(static_cast<int>(kVecBatch),
-                           static_cast<int>(model.max_q8_cols())),
+        a, qfn_mmq_q8_1_bytes(q8_rows, static_cast<int>(model.max_q8_cols())),
         error_msg);
   }
   const auto q8_1 = [&](std::size_t k) {
     return Alloc<std::uint8_t>(
-        a, qfn_mmq_q8_1_bytes(static_cast<int>(kVecBatch), static_cast<int>(k)),
-        error_msg);
+        a, qfn_mmq_q8_1_bytes(q8_rows, static_cast<int>(k)), error_msg);
   };
   s.xn_q8_1 = q8_1(hc_dim);
   s.lo_q8_1 = q8_1(c.hc_low_rank);
@@ -1250,8 +1269,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
         return Alloc<std::uint8_t>(a, bytes, error_msg);
       }))
     return nullptr;
-  s.logits =
-      f32(static_cast<std::size_t>(e->options_.max_logit_rows) * c.vocab_size);
+  // A 9-16-row verification keeps every row's logits on the device; the
+  // host copy takes them in pieces of max_logit_rows (Forward).
+  s.logits = f32(static_cast<std::size_t>(std::max(
+                     e->options_.max_logit_rows, e->verify_rows_)) *
+                 c.vocab_size);
   {
     void* control = nullptr;
     void* tokens = nullptr;
