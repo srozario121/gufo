@@ -425,6 +425,35 @@ void CheckFusedDecodeMixer(std::uint32_t tokens, bool with_inject,
                           kRank,
                           kEps,
                           1.0F / kStreams};
+  // Up to eight tokens take one fused launch. Wider passes (one Forward
+  // verification of 9..16 rows, item 94) run the separate kernels above at
+  // their full width (the reference): they must equal the fused launches a
+  // pass of eight rows and a pass of the rest give, row by row.
+  const auto fused = [&](const q::HcFusedMix& m, hipStream_t stream) {
+    constexpr std::uint32_t kPiece = 8;
+    for (std::uint32_t first = 0; first < tokens; first += kPiece) {
+      q::HcFusedMix piece = m;
+      const std::size_t t = first;
+      piece.res = m.res + t * kDim;
+      piece.block_out = m.block_out + t * kHidden;
+      piece.inject = m.inject + t * kStreams * parts;
+      piece.xn = m.xn + t * kDim;
+      piece.xn_q8 = static_cast<std::uint8_t*>(m.xn_q8) +
+                    qfn_mmq_q8_1_bytes(static_cast<int>(first), kDim);
+      piece.lo = m.lo + t * kRank;
+      piece.lo_q8 = static_cast<std::uint8_t*>(m.lo_q8) +
+                    qfn_mmq_q8_1_bytes(static_cast<int>(first), lo_cols);
+      piece.mixed = m.mixed + t * kHidden;
+      piece.mixed_q8 = static_cast<std::uint8_t*>(m.mixed_q8) +
+                       qfn_mmq_q8_1_bytes(static_cast<int>(first), kHidden);
+      if (m.inject_out != nullptr)
+        piece.inject_out = m.inject_out + t * kStreams * parts;
+      if (!q::HcMixQ8Fused(d_state.get(), piece,
+                           std::min(kPiece, tokens - first), stream))
+        return false;
+    }
+    return true;
+  };
   const auto compare = [&](const char* when) {
     const auto check = [&](auto& a, auto& b, const char* name) {
       if (Bytes(&a) != Bytes(&b)) {
@@ -459,7 +488,7 @@ void CheckFusedDecodeMixer(std::uint32_t tokens, bool with_inject,
   // Eager launches, then a captured graph replayed from poisoned outputs.
   for (int launch = 0; launch < 3; ++launch) {
     reset(&out, static_cast<unsigned char>(0xA5 + launch));
-    if (!q::HcMixQ8Fused(d_state.get(), mix, tokens, nullptr)) {
+    if (!fused(mix, nullptr)) {
       throw std::runtime_error("fused decode mixer rejected");
     }
     CheckHip(hipDeviceSynchronize(), "fused decode mixer");
@@ -471,7 +500,7 @@ void CheckFusedDecodeMixer(std::uint32_t tokens, bool with_inject,
     Upload(&out.inject, inject);
     q::HcFusedMix aliased = mix;
     aliased.inject = out.inject.get();
-    if (!q::HcMixQ8Fused(d_state.get(), aliased, tokens, nullptr)) {
+    if (!fused(aliased, nullptr)) {
       throw std::runtime_error("fused decode mixer rejected");
     }
     CheckHip(hipDeviceSynchronize(), "aliased fused decode mixer");
@@ -483,7 +512,7 @@ void CheckFusedDecodeMixer(std::uint32_t tokens, bool with_inject,
   hipGraphExec_t exec = nullptr;
   CheckHip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
            "capture");
-  const bool captured = q::HcMixQ8Fused(d_state.get(), mix, tokens, stream);
+  const bool captured = fused(mix, stream);
   CheckHip(hipStreamEndCapture(stream, &graph), "capture end");
   if (!captured) {
     throw std::runtime_error("fused decode mixer capture rejected");
@@ -582,6 +611,12 @@ int main() {
     for (std::uint32_t n = 1; n <= 8; ++n) {
       CheckFusedDecodeMixer(n, true);
     }
+    // 9..16 rows: the separate kernels at full width against eight-row and
+    // remainder fused launches (item 94).
+    for (std::uint32_t n = 9; n <= 16; ++n)
+      for (bool with_inject : {false, true})
+        for (float scale : {0.0001F, 1.0F, 10000.0F})
+          CheckFusedDecodeMixer(n, with_inject, scale);
     for (std::uint32_t rows = 1; rows <= 8; ++rows)
       for (bool inject : {false, true})
         for (float scale : {0.0001F, 1.0F, 10000.0F})
