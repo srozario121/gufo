@@ -264,6 +264,18 @@ struct ExecutorTestAccess {
   static bool SetDecodeOverlap(const Executor& exec, bool overlap) {
     return std::exchange(const_cast<Executor&>(exec).decode_overlap_, overlap);
   }
+  /// The compute streams must not order against the legacy null stream: a
+  /// blocking stream makes every launch wait on the null stream's last
+  /// command (hip::Device::WaitActiveStreams).
+  static void RequireNonBlockingStreams(const Executor& exec) {
+    for (const auto stream : {exec.stream_, exec.side_stream_}) {
+      unsigned int flags = 0;
+      if (stream == nullptr || hipStreamGetFlags(stream, &flags) != hipSuccess)
+        throw std::runtime_error("executor stream flags unavailable");
+      if ((flags & hipStreamNonBlocking) == 0)
+        throw std::runtime_error("executor stream is blocking");
+    }
+  }
   static void RequireIdle(const Executor& exec) {
     for (const auto stream : {exec.stream_, exec.side_stream_}) {
       hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
@@ -689,6 +701,7 @@ int main(int argc, char** argv) {
                                  &error);
     if (!exec)
       Throw("executor", error);
+    rocm::ExecutorTestAccess::RequireNonBlockingStreams(*exec);
     if (graph_only) {
       DecodeGraphChecks(*exec);
       return 0;
