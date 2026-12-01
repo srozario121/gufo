@@ -217,16 +217,15 @@ int main(int argc, char** argv) {
           prompts = MakePrompts(*model);
         for (std::size_t p = 0; p < prompts.size(); ++p) {
           for (std::size_t c = 0; c < kConfigs.size(); ++c) {
-            const std::string label = sw.name + " limit " +
-                                      std::to_string(limit) + " " +
-                                      prompts[p].name + " " +
-                                      std::string(kConfigNames[c]);
+            const std::string label =
+                sw.name + " limit " + std::to_string(limit) + " " +
+                prompts[p].name + " " + std::string(kConfigNames[c]);
             auto run = Speculative(*model, prompts[p].tokens, kConfigs[c]);
             if (is_reference) {
               std::cout << label << ": reference, widest cycle "
-                        << (run.widths.empty() ? 0
-                                               : *std::ranges::max_element(
-                                                     run.widths))
+                        << (run.widths.empty()
+                                ? 0
+                                : *std::ranges::max_element(run.widths))
                         << '\n';
               reference[{limit, p, c}] = std::move(run);
               continue;
@@ -237,8 +236,7 @@ int main(int argc, char** argv) {
             std::cout << label << ": " << (same ? "ok" : "MISMATCH")
                       << ", matched " << matched << "/" << want.tokens.size()
                       << (run.widths == want.widths ? "" : ", widths differ")
-                      << (run.drafted == want.drafted ? ""
-                                                      : ", drafts differ")
+                      << (run.drafted == want.drafted ? "" : ", drafts differ")
                       << (run.rng == want.rng ? "" : ", sampler state differs")
                       << '\n';
             failed = failed || !same;
