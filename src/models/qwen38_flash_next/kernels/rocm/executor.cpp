@@ -4154,10 +4154,27 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // Decode-sized batches replay as graphs; a pooling backlog (the first
   // batch past the budget) needs the wider eager grid.
   const std::uint32_t graph_pool_grid = n / std::max(c.compress_ratio, 1u) + 1;
+  // A wide verification replays too when each segment fits its own graph
+  // grid and shares the pass's sparsity: the captured attention launches
+  // follow each segment's host-side sparse branch, which the key carries
+  // only for the whole pass. The pass that first crosses the budget, or
+  // carries a pooling backlog, runs eagerly.
+  bool segments_replay = true;
+  for (std::uint32_t s = 0; s < verify_segment_count_; ++s) {
+    auto& seg = verify_segments_[s];
+    seg.pool =
+        seg.sparse && seg.complete > seg.blocks ? seg.complete - seg.blocks : 0;
+    seg.graph_pool = seg.count / std::max(c.compress_ratio, 1u) + 1;
+    segments_replay =
+        segments_replay && seg.sparse == sparse && seg.pool <= seg.graph_pool;
+  }
   // GUFO_DISABLE_DECODE_GRAPHS runs them eagerly (decode_switches.hpp).
   const bool graph = !decode_switches_.disable_graphs && !prefill_phase &&
-                     n <= kVecBatch && pool_grid <= graph_pool_grid &&
+                     (n <= kVecBatch ? pool_grid <= graph_pool_grid
+                                     : wide && segments_replay) &&
                      session.position_ >= session.VisionLayout().PrefixLength();
+  for (std::uint32_t s = 0; graph && s < verify_segment_count_; ++s)
+    verify_segments_[s].pool = verify_segments_[s].graph_pool;
   const std::uint64_t key = static_cast<std::uint64_t>(n) |
                             (static_cast<std::uint64_t>(n_logits) << 16) |
                             (static_cast<std::uint64_t>(speculative) << 32) |
@@ -4771,11 +4788,9 @@ bool Executor::WideVerifyMixer(const DeviceLayer& l, std::uint32_t il,
       view.qg = base.qg + std::size_t{seg.first} * 2 * c.AttentionQDim();
     }
     UseScratch(view);
-    const auto pool =
-        seg.sparse && seg.complete > seg.blocks ? seg.complete - seg.blocks : 0;
     if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out,
                    seg.count, &seg.control->position, &seg.control->blocks,
-                   seg.start, pool, session.max_context_, seg.sparse,
+                   seg.start, seg.pool, session.max_context_, seg.sparse,
                    error_msg, false, true, false))
       return false;
   }
