@@ -2722,9 +2722,13 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
   }
   const bool same_shape = a.type == b.type && a.rows == b.rows &&
                           a.cols == b.cols && a.experts == b.experts;
+  // Past eight rows (a 9-16-row verification) only Q4_K groups the rows
+  // per expert with the eight-row arithmetic; Moe runs other formats in
+  // eight-row pieces.
   if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
-      (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
-       a.type == GgmlType::kQ8_0)) {
+      (a.type == GgmlType::kQ4_K ||
+       (n_tokens <= kVecBatch &&
+        (a.type == GgmlType::kQ5_K || a.type == GgmlType::kQ8_0)))) {
     // The shared expert quantized the same rows (or their producer did).
     const void* ready = ReadyQ8(x, n_tokens, a.cols);
     if ((ready != nullptr
@@ -2787,6 +2791,9 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
   // Model geometry and Q8_0 projections only: a mixer in another format
   // keeps the separate kernels.
   const Config& c = config();
+  // At most eight rows: a 9-16-row verification takes the separate kernels
+  // at its full width, which give each row the fused launch's bits
+  // (hc_mix_ops).
   return hc_fused_state_ != nullptr && !MatrixRows(n_tokens) &&
          n_tokens <= kVecBatch && c.hc_count == 4 && c.hidden_size == 2560 &&
          c.hc_low_rank == 320 && m.down.type == GgmlType::kQ8_0 &&
@@ -3930,6 +3937,29 @@ bool Executor::DefaultMoeFfn(const DeviceLayer& l,
       UseScratch(base);
       throw;
     }
+  }
+  if (!MatrixRows(n_tokens) && n_tokens > kVecBatch &&
+      l.ffn_gate_exps.type != GgmlType::kQ4_K) {
+    // A 9-16-row verification whose routed experts are not Q4_K: eight-row
+    // pieces, each with an ordinary verification's routed arithmetic (as
+    // MoeBatch runs them).
+    const auto base = s_;
+    for (std::uint32_t r = 0; r < n_tokens; r += kVecBatch) {
+      UseScratch(RowScratch(base, r));
+      bool ok = false;
+      try {
+        ok = MoeExperts(l, x + std::size_t{r} * c.hidden_size,
+                        out + std::size_t{r} * c.hidden_size,
+                        std::min(kVecBatch, n_tokens - r), error_msg);
+      } catch (...) {
+        UseScratch(base);
+        throw;
+      }
+      UseScratch(base);
+      if (!ok)
+        return false;
+    }
+    return JoinSide(error_msg);
   }
   return MoeExperts(l, x, out, n_tokens, error_msg) && JoinSide(error_msg);
 }
