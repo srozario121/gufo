@@ -39,8 +39,13 @@ __launch_bounds__(32 * token_waves, 1) static __global__
           weights, input + token * stride_col_y + kbx,
           row_offset + kbx, kqs);
       if constexpr (has_gate) {
-        gate_sum[j] += vec_dot_q8_0_q8_1(gate, input + j * stride_col_y + kbx,
-                                         row_offset + kbx, kqs);
+        // A wave of a multi-wave gated launch (9-16 rows, item 94) reads its
+        // own columns; one wave keeps the expression it always had (`token`
+        // equals `j` there).
+        const int gate_token = token_waves > 1 ? token : j;
+        gate_sum[j] += vec_dot_q8_0_q8_1(
+            gate, input + gate_token * stride_col_y + kbx, row_offset + kbx,
+            kqs);
       }
     }
   }
@@ -666,6 +671,22 @@ static void launch_q8_batch(const void* weights, const block_q8_1* input,
   }
 }
 
+// Gated 9..16-input batches (item 94: one Forward verification of up to 16
+// rows): two waves on one weight row, each with the eight-input arithmetic
+// of launch_q8<8>'s gated kernel, so the gate and up rows are read once for
+// every input. Every width takes the ragged instantiation, 16 included: the
+// levers (94.11, f30e14e1) found it bit-equal to the one-input kernel at
+// 9..15 rows while the unclamped one, under the library's -ffast-math, gave
+// other bits at 16. At 16 rows the clamp is the identity.
+template<int waves>
+static void launch_q8_gated_batch(const void* weights, const void* gate,
+                                  const block_q8_1* input, float* output,
+                                  int k, int rows, int tokens,
+                                  int input_stride, hipStream_t stream) {
+  mul_mat_vec_q8<8, true, waves, true><<<rows, 32 * waves, 0, stream>>>(
+      weights, gate, input, output, k, rows, input_stride, tokens);
+}
+
 template<int token_tiles>
 static void launch_q8_matrix(const void* weights, const block_q8_1* input,
                              float* output, int k, int rows, int tokens,
@@ -719,7 +740,23 @@ void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
                            stream);
     return;
   }
+  if (!gate && k == 6144 && rows == 2560 && tokens >= 9 && tokens <= 16) {
+    // The GDN and attention output projections of a 9..16-row verification
+    // (item 94): the int8 WMMA decode tile reads them once and matched the
+    // one-input kernel bit for bit (microbenchmark wmb16: 91 us at 16 rows
+    // against 113 us for two waves). Nothing else projects this shape at
+    // more than eight rows.
+    launch_q8_matrix<1>(weights, input, output, k, rows, tokens, input_stride,
+                        stream);
+    return;
+  }
   GGML_ASSERT(k % QK8_0 == 0 && rows > 0);
+  if (tokens > 8 && gate) {
+    GGML_ASSERT(tokens <= 16);
+    launch_q8_gated_batch<2>(weights, gate, input, output, k, rows, tokens,
+                             input_stride, stream);
+    return;
+  }
   if (tokens > 8) {
     GGML_ASSERT(tokens <= 32 && !gate);
     // Each wave retains the eight-row arithmetic. Adjacent waves work

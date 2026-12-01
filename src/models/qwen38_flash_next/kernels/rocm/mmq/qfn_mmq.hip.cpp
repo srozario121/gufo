@@ -701,7 +701,7 @@ extern "C" int qfn_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gate,
   if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 || K <= 0 || K % 32 != 0 ||
       (N > 32 && !wide_matrix && !grouped_matrix &&
        (M != 320 || K != 10240 || N % 8 != 0)) ||
-      (N > MMVQ_MAX_BATCH_SIZE && W_gate)) {
+      (N > 2 * MMVQ_MAX_BATCH_SIZE && W_gate)) {
     fprintf(stderr,
             "qfn_mmq_q8_0_dense_vec_preq: bad arguments M=%d N=%d K=%d\n", M, N,
             K);
@@ -709,6 +709,20 @@ extern "C" int qfn_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gate,
   }
   if (N <= MMVQ_MAX_BATCH_SIZE && M == 320 && K == 10240 && W_gate == nullptr) {
     launch_q8_hc_down(W, X_q8, out_f32, N, stream);
+    return hipGetLastError() == hipSuccess ? 0 : -3;
+  }
+  if (N > MMVQ_MAX_BATCH_SIZE && N < 2 * MMVQ_MAX_BATCH_SIZE && M == 320 &&
+      K == 10240 && W_gate == nullptr) {
+    // 9..15 rows of the HC down projection (item 94): the eight-row group
+    // and the remainder, each with the kernel and bits of its own width, as
+    // DenseBatch's two launches give them. The 3.3 MB weight stays in cache.
+    const auto* x = static_cast<const block_q8_1*>(X_q8);
+    qfn_q8_hc_down_kernel<8, true><<<dim3(320, 1), 32, 0, stream>>>(
+        static_cast<const block_q8_0*>(W), x, out_f32);
+    launch_q8_hc_down(
+        W, x + std::size_t{MMVQ_MAX_BATCH_SIZE} * (GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1),
+        out_f32 + std::size_t{MMVQ_MAX_BATCH_SIZE} * M, N - MMVQ_MAX_BATCH_SIZE,
+        stream);
     return hipGetLastError() == hipSuccess ? 0 : -3;
   }
   if (N > MMVQ_MAX_BATCH_SIZE && N % 8 == 0 && M == 320 && K == 10240) {
