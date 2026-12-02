@@ -528,6 +528,62 @@ the compute streams depend on is ordered explicitly. The audit:
 `qwen38_flash_next.wide_verification` and `qwen38_flash_next.decode_graph`
 check both streams' flags with `hipStreamGetFlags`.
 
+### Qwen3.8 Flash-Next one-pass verification of 9-16 rows
+
+```sh
+GUFO_DISABLE_WIDE16=1 ./result/bin/gufo serve ...   # 9-16-row chains: ForwardWide
+```
+
+A verification chain of 9-16 rows (an MTP chain past a limit of seven, or a
+prompt-lookup copy) runs as one `Executor::Forward(kVerify)` pass instead of
+`Executor::ForwardWide`, which was eager and lacked the decode path's fusions
+(srozario121/gufo_mtp_continuous_learning item 94, "the 9-row jump").
+`Executor::max_verify_rows()` is 16 when MTP is loaded, the verifier is a full
+eight rows and the switch is unset; otherwise it is `max_speculative()`.
+Chains of 17-64 rows keep ForwardWide.
+
+- The vector routes widen to the pass's rows for that pass only (a scoped
+  `vector_rows`): the HC mixer, the dense projections, the shared expert, the
+  router and the routed experts read their weights once for every row. Every
+  other pass, and every pass of at most eight rows, keeps the eight-row
+  dispatch.
+- New launches at 9-16 rows, each giving every row the bits of the one-row or
+  eight-row kernel: the gated shared expert on two waves of the eight-input
+  arithmetic (ragged at every width), the 6144x2560 GDN/attention output on the
+  int8 WMMA decode tile, the HC down projection as an eight-row group and the
+  remainder. The other dense shapes use the existing tile (K 2560, 320x10240)
+  or two-wave routes. The fused HC mixer stays at eight rows; wider passes run
+  its separate kernels at full width. Q4_K routed experts group up to eight
+  tokens per expert; other expert formats run in eight-row pieces. The
+  shared-expert side stream stays off above eight rows.
+- Attention, GatedDeltaNet and PLE run in ForwardWide's eight-row segments
+  (`Executor::verify_segments_`), with its segment-1 rollback rows and
+  control, so `Rollback` is unchanged.
+- The pass is captured and replayed like a decode pass when both segments have
+  the pass's sparse state and fit their own pooling grid; the pass that
+  crosses the indexer budget runs eagerly. `GUFO_DISABLE_DECODE_GRAPHS=1` runs
+  it eagerly too.
+- Logits stay on the device and download in `max_logit_rows` pieces; the rows
+  are selected as after ForwardWide (`wide_rows_`, `selected_logits_`).
+
+`GUFO_DISABLE_WIDE16=1`, read once in `Executor::Create` and shown in the
+`[decode-switches]` line, restores the previous route exactly: Forward takes
+at most eight verification rows, its scratch is sized for eight, and 9-16-row
+chains verify through ForwardWide. Unset or `0` enables the one pass; any
+other value refuses to load.
+
+Exactness, row by row against the one-row or eight-row arithmetic:
+`projection_ops` (every dense shape, gated and not, 1-16 rows),
+`hc_mix_ops` (9-16-row mixers against eight-row and remainder fused launches),
+`routed_wmma_ops` (Q4_K gated experts at 1-16 tokens, from float and
+pre-quantized rows, spread and shared experts), `wide_verification`
+(Forward of 9-16 rows against consecutive eight-row passes and ForwardWide,
+logits and rollback state at every cut, from dense, budget-crossing and sparse
+positions), `decode_graph` (eager against replay over cut-back cycles) and
+`wide_verification_wide16_off`. `decode_switch_session` compares the switch
+on and off end to end at limits 7 and 14 and greedy speculative decoding with
+ordinary decoding.
+
 ## Promotion Gates
 
 A performance change is retained only when:
