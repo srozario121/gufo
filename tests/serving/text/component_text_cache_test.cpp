@@ -924,6 +924,18 @@ void PromptTargetBeforeGridKeepsItsPurpose() {
   assert(purpose(2000) ==
          static_cast<int>(cache::RetentionPurpose::kContinuation));
   assert(purpose(2048) == static_cast<int>(cache::RetentionPurpose::kHistory));
+  // Acquire and retention lines name their checkpoint; a cold acquire names
+  // none, with the index's selection reason.
+  const auto log = output.str();
+  assert(log.find("event=acquire reuse=none selected_tokens=0 "
+                  "restored_bytes=0 remapped_bytes=0 checkpoint=0 "
+                  "selection_reason=") !=
+         std::string::npos);
+  const auto admitted = log.find(" tokens=2000 purpose=");
+  assert(admitted != std::string::npos);
+  const auto checkpoint = log.find(" checkpoint=", admitted);
+  assert(checkpoint != std::string::npos &&
+         log.compare(checkpoint, 13, " checkpoint=0") != 0);
 }
 void ColdAcquireResetsOnce() {
   auto runner = std::make_shared<Runner>();
