@@ -725,7 +725,8 @@ extern "C" int qfn_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gate,
         stream);
     return hipGetLastError() == hipSuccess ? 0 : -3;
   }
-  if (N > MMVQ_MAX_BATCH_SIZE && N % 8 == 0 && M == 320 && K == 10240) {
+  if (N > MMVQ_MAX_BATCH_SIZE && N % 8 == 0 && M == 320 && K == 10240 &&
+      W_gate == nullptr) {
     qfn_q8_hc_down_kernel<8, true><<<dim3(320, N / 8), 32, 0, stream>>>(
         static_cast<const block_q8_0*>(W),
         static_cast<const block_q8_1*>(X_q8), out_f32);
