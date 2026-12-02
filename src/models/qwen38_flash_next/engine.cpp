@@ -1752,7 +1752,21 @@ bool Session::DecodeStep(std::size_t max_tokens,
                   : pending.gpu_verification ? nullptr
                                              : verify_logits_.data();
   auto& exec = *model_->executor_;
-  if (pending.chain.size() > exec.max_speculative()) {
+  if (pending.chain.size() > exec.max_speculative() &&
+      pending.chain.size() <= exec.max_verify_rows()) {
+    // A wide copy or the depth probe's MTP chain of 9-16 rows: one Forward
+    // pass (item 94), with ForwardWide's segments, rows and head modes.
+    if (!pending.gpu_verification)
+      verify_logits_.resize(std::max(
+          verify_logits_.size(), pending.chain.size() * model_->VocabSize()));
+    if (!exec.Forward(*session_, pending.chain, pending.chain.size(),
+                      pending.gpu_verification ? nullptr
+                                               : verify_logits_.data(),
+                      rocm::Executor::ForwardMode::kVerify, error_msg, {}, {},
+                      pending.mtp_wide ? pending.head_mode
+                                       : rocm::kHeadChainInline))
+      return false;
+  } else if (pending.chain.size() > exec.max_speculative()) {
     // A wide copy, or the depth probe's MTP chain past eight rows, which
     // keeps its head mode (PrepareDecode).
     if (!pending.gpu_verification)
