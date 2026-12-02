@@ -139,7 +139,9 @@ struct RetentionRequest {
 // within one RAM-budget turnover, least recently used first; then reused
 // ones. A conversation's recency includes its retained descendants. An
 // unreused conversation gives up covered near-duplicates, then its leaf,
-// then its shallowest history boundary, which other prompts may share. A
+// then its shallowest history boundary, which other prompts may share. That
+// leaf, a last copy, waits until no other unreused conversation keeps a
+// covered record that is not a fork, its shallowest history included. A
 // reused conversation gives up covered records, then leaves. In both, a
 // fork that two continuations extended directly outlives those leaves.
 class RetentionPolicy {
