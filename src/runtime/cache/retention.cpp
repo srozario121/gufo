@@ -624,6 +624,32 @@ std::size_t RetentionPolicy::Victim(const RetentionRequest& r,
     if (superseded != limit_)
       return superseded;
   }
+  // An unreused conversation's last copy outlives the covered records of
+  // other unreused conversations. Each frees only its fixed per-checkpoint
+  // cost (private state and window), while losing the last copy turns that
+  // conversation's next turn into a full prefill: several long prompts a
+  // budget holds only as single deep copies then all keep them. A
+  // conversation's own shallow history still outlives its last copy, forks
+  // stay shared, and reused conversations keep their turnover protection.
+  if (!record_pressure && target != limit_ && order[0] == 2 &&
+      records_[target].below.none()) {
+    std::size_t covered = limit_;
+    decltype(order) covered_order{};
+    for (std::size_t i = 0; i < limit_; ++i) {
+      if (i == target || i == source || !records_[i].checkpoint ||
+          records_[i].below.none() || records_[i].below[target] ||
+          records_[i].forked || !eligible(i) || Branch(i))
+        continue;
+      const auto candidate = PressureOrder(i, r, priority(i));
+      if (candidate[0] == 2 &&
+          (covered == limit_ || candidate < covered_order)) {
+        covered = i;
+        covered_order = candidate;
+      }
+    }
+    if (covered != limit_)
+      target = covered;
+  }
   if (target == limit_ && replaces_source)
     return source;
   // preserve_source protects byte admission while capture is incomplete. At
