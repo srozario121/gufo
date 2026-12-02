@@ -497,10 +497,10 @@ void WideGraphChecks(const Executor& exec) {
         if (!exec.Forward(*replay, tokens, width, actual.data(),
                           Executor::ForwardMode::kVerify, &error))
           Throw("wide graph candidate", error);
-        RequireExact(expected, actual,
-                     "wide eager/replay logits differ: width=" +
-                         std::to_string(width) +
-                         " pass=" + std::to_string(pass));
+        RequireExact(
+            expected, actual,
+            "wide eager/replay logits differ: width=" + std::to_string(width) +
+                " pass=" + std::to_string(pass));
         const auto count = Access::Graphs(*replay);
         if ((pass == 0 && count != 0) || (pass == 1 && count == 0) ||
             (pass > 1 && count != graphs))
@@ -806,11 +806,10 @@ int Wide16Checks(const Executor& exec) {
         const auto next = Argmax(std::span<const float>(one_rows).subspan(
             std::size_t{keep - 1} * vocab, vocab));
         const auto continued = continue_from(*one, next);
-        const bool same_state =
-            one->position() == reference->position() &&
-            continued == continue_from(*reference, next) &&
-            one->position() == wide->position() &&
-            continued == continue_from(*wide, next);
+        const bool same_state = one->position() == reference->position() &&
+                                continued == continue_from(*reference, next) &&
+                                one->position() == wide->position() &&
+                                continued == continue_from(*wide, next);
         std::cout << "wide16 prompt=" << prompt << " rows=" << n
                   << " keep=" << keep << ": logits vs 8-row passes "
                   << (same_rows ? "exact" : "DIFFER") << ", vs ForwardWide "

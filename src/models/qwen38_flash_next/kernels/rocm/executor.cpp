@@ -1103,8 +1103,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.tokens = Alloc<std::int32_t>(a, T, error_msg);
   s.x_half = Alloc<std::uint16_t>(a, T * model.max_half_cols(), error_msg);
   // The vector routes' Q8_1 rows: eight, or a 9-16-row verification's.
-  const int q8_rows =
-      static_cast<int>(std::max(kVecBatch, e->verify_rows_));
+  const int q8_rows = static_cast<int>(std::max(kVecBatch, e->verify_rows_));
   for (void*& slot : s.x_q8) {
     slot = Alloc<std::uint8_t>(
         a, qfn_mmq_q8_1_bytes(q8_rows, static_cast<int>(model.max_q8_cols())),
@@ -1253,8 +1252,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.shexp_half = Alloc<__half>(a, T * c.shared_expert_ff, error_msg);
   // A 9-16-row verification keeps every row's logits on the device; the
   // host copy takes them in pieces of max_logit_rows (Forward).
-  s.logits = f32(static_cast<std::size_t>(std::max(
-                     e->options_.max_logit_rows, e->verify_rows_)) *
+  s.logits = f32(static_cast<std::size_t>(
+                     std::max(e->options_.max_logit_rows, e->verify_rows_)) *
                  c.vocab_size);
   if (const auto* trim = model.head_trim()) {
     // One projection can carry a decode batch of 8 sessions by 8 rows, one
@@ -4217,17 +4216,16 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   }
   // A wide verification's logits stay on the device (s_.logits); the pinned
   // staging buffer holds max_logit_rows rows, so they download in pieces.
-  for (std::uint32_t first = 0; logits != nullptr &&
-                                n_logits > options_.max_logit_rows &&
-                                first < n_logits;
+  for (std::uint32_t first = 0;
+       logits != nullptr && n_logits > options_.max_logit_rows &&
+       first < n_logits;
        first += options_.max_logit_rows) {
     const std::size_t count =
         std::size_t{std::min(options_.max_logit_rows, n_logits - first)} *
         c.vocab_size;
-    if (!Check(hipMemcpyAsync(logits_host_,
-                              s_.logits + std::size_t{first} * c.vocab_size,
-                              count * sizeof(float), hipMemcpyDeviceToHost,
-                              stream_),
+    if (!Check(hipMemcpyAsync(
+                   logits_host_, s_.logits + std::size_t{first} * c.vocab_size,
+                   count * sizeof(float), hipMemcpyDeviceToHost, stream_),
                "wide verification logits", error_msg) ||
         !Check(hipStreamSynchronize(stream_), "wide verification logits",
                error_msg))
@@ -4430,10 +4428,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
     // A wide verification's later segment reads its own position.
     for (std::uint32_t s = 1; s < verify_segment_count_; ++s) {
-      if (!Check(hipMemcpyAsync(verify_segments_[s].control,
-                                verify_controls_host_ + s,
-                                sizeof(Session::Control), hipMemcpyHostToDevice,
-                                stream_),
+      if (!Check(hipMemcpyAsync(
+                     verify_segments_[s].control, verify_controls_host_ + s,
+                     sizeof(Session::Control), hipMemcpyHostToDevice, stream_),
                  "segment control upload", error_msg))
         return false;
     }
@@ -4453,10 +4450,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const DeviceLayer& l = layers[il];
     const bool segmented = verify_segment_count_ > 1;
     if (c.IsPleLayer(il) &&
-        !(segmented
-              ? WideVerifyPle(l, session, embeddings_ready, error_msg)
-              : Ple(l, session, n, s_.res, speculative, error_msg,
-                    embeddings_ready, checkpoints))) {
+        !(segmented ? WideVerifyPle(l, session, embeddings_ready, error_msg)
+                    : Ple(l, session, n, s_.res, speculative, error_msg,
+                          embeddings_ready, checkpoints))) {
       return false;
     }
     // Both stacked SSM projections consume the same F16 input. Avoid writing
@@ -4695,10 +4691,10 @@ bool Executor::WideVerifyPle(const DeviceLayer& l, Session& session,
       continue;
     }
     auto& wide = wide_segments_[s - 1];
-    if (!Check(hipMemcpyAsync(wide.ple_start, session.ple_history_,
-                              std::size_t{c.PleConvHistory()} * c.HcDim() *
-                                  sizeof(float),
-                              hipMemcpyDeviceToDevice, stream_),
+    if (!Check(hipMemcpyAsync(
+                   wide.ple_start, session.ple_history_,
+                   std::size_t{c.PleConvHistory()} * c.HcDim() * sizeof(float),
+                   hipMemcpyDeviceToDevice, stream_),
                "segment PLE start", error_msg))
       return false;
     std::swap(session.ple_snapshots_, wide.ple);
@@ -4717,8 +4713,7 @@ bool Executor::WideVerifyPle(const DeviceLayer& l, Session& session,
 }
 
 bool Executor::WideVerifyMixer(const DeviceLayer& l, std::uint32_t il,
-                               Session& session,
-                               std::string* error_msg) const {
+                               Session& session, std::string* error_msg) const {
   // The projections read their weights once for every row (the vector
   // routes at the pass width); each segment then runs an ordinary
   // verification's GatedDeltaNet or attention core, as ForwardWide's do.
@@ -4729,9 +4724,8 @@ bool Executor::WideVerifyMixer(const DeviceLayer& l, std::uint32_t il,
     Scratch scratch;
     ~RestoreScratch() { executor->UseScratch(scratch); }
   } restore{this, base};
-  const std::uint32_t n =
-      verify_segments_[verify_segment_count_ - 1].first +
-      verify_segments_[verify_segment_count_ - 1].count;
+  const std::uint32_t n = verify_segments_[verify_segment_count_ - 1].first +
+                          verify_segments_[verify_segment_count_ - 1].count;
   if (l.linear) {
     if (!l.ssm_in.empty()) {
       if (!Dense(l.ssm_in, base.mixed, base.qkvz, n, error_msg))
@@ -4761,10 +4755,10 @@ bool Executor::WideVerifyMixer(const DeviceLayer& l, std::uint32_t il,
         if (!Check(hipMemcpyAsync(wide.conv_start[il], state.conv_state,
                                   conv_bytes, hipMemcpyDeviceToDevice, stream_),
                    "segment conv start", error_msg) ||
-            !Check(hipMemcpyAsync(wide.state_start[il], state.state,
-                                  state_bytes, hipMemcpyDeviceToDevice,
-                                  stream_),
-                   "segment state start", error_msg))
+            !Check(
+                hipMemcpyAsync(wide.state_start[il], state.state, state_bytes,
+                               hipMemcpyDeviceToDevice, stream_),
+                "segment state start", error_msg))
           return false;
         state.conv_snapshots = wide.conv[il];
         state.state_snapshots = wide.state[il];
@@ -4795,10 +4789,10 @@ bool Executor::WideVerifyMixer(const DeviceLayer& l, std::uint32_t il,
       view.qg = base.qg + std::size_t{seg.first} * 2 * c.AttentionQDim();
     }
     UseScratch(view);
-    if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out,
-                   seg.count, &seg.control->position, &seg.control->blocks,
-                   seg.start, seg.pool, session.max_context_, seg.sparse,
-                   error_msg, false, true, false))
+    if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, seg.count,
+                   &seg.control->position, &seg.control->blocks, seg.start,
+                   seg.pool, session.max_context_, seg.sparse, error_msg, false,
+                   true, false))
       return false;
   }
   UseScratch(base);

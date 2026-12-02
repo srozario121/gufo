@@ -764,8 +764,8 @@ private:
   /// recurrent and attention cores per segment.
   bool WideVerifyPle(const DeviceLayer& l, Session& session,
                      bool embeddings_ready, std::string* error_msg) const;
-  bool WideVerifyMixer(const DeviceLayer& l, std::uint32_t il,
-                       Session& session, std::string* error_msg) const;
+  bool WideVerifyMixer(const DeviceLayer& l, std::uint32_t il, Session& session,
+                       std::string* error_msg) const;
   /// Enqueues one trunk batch (control and token upload through logits).
   bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,
                    bool download_logits, bool speculative, bool sparse,
