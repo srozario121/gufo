@@ -715,25 +715,25 @@ void RotatingLongPromptsKeepTheirLastCopies() {
             retained.push_back(c.boundary);
           lookup = {};
           // The server's plan: no learned points, its budget's grid limit.
-          const auto captures = PlanCaptures(
-              adapter, *slot,
-              {kPrompt, reused, kStable, 0, true, false, retained,
-               GridLimit(kBudget, kFixed)});
+          const auto captures =
+              PlanCaptures(adapter, *slot,
+                           {kPrompt, reused, kStable, 0, true, false, retained,
+                            GridLimit(kBudget, kFixed)});
           for (const auto& capture : captures) {
             const auto prefix =
                 std::span<const Token>(tokens).first(capture.boundary);
             const std::vector<ComponentPosition> positions{
                 {{1}, prefix.size()}, {{2}, prefix.size()}};
-            RetentionRequest request{
-                prefix,
-                {1},
-                {},
-                capture.purpose == CheckpointPurpose::kGrid
-                    ? RetentionPurpose::kHistory
-                : capture.boundary == kPrompt ? RetentionPurpose::kRetry
-                                              : RetentionPurpose::kContinuation,
-                std::min<Rows>(kStable, prefix.size()),
-                source};
+            RetentionRequest request{prefix,
+                                     {1},
+                                     {},
+                                     capture.purpose == CheckpointPurpose::kGrid
+                                         ? RetentionPurpose::kHistory
+                                     : capture.boundary == kPrompt
+                                         ? RetentionPurpose::kRetry
+                                         : RetentionPurpose::kContinuation,
+                                     std::min<Rows>(kStable, prefix.size()),
+                                     source};
             request.new_payload_bytes = history.NewPayloadBytes(positions);
             request.reused = reused != 0;
             request.reused_tokens = reused;
