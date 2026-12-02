@@ -261,6 +261,9 @@ inline std::string GenerationLogDetails(
     out << " cache_miss_reason=" << result.cache_miss_reason
         << " common_prefix_tokens=" << result.cache_common_prefix_tokens
         << " nearest_checkpoint_tokens=" << result.cache_checkpoint_tokens;
+  if (!result.cache_hit && !result.cache_miss_reason.empty() &&
+      result.component_cache)
+    out << " selection_reason=" << result.component_cache->selection_reason;
   return out.str();
 }
 

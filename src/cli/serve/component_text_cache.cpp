@@ -155,7 +155,8 @@ public:
               " purpose=" + std::to_string(static_cast<unsigned>(e.purpose)) +
               " rank=" + std::to_string(e.rank) +
               " unique_bytes_freed=" + std::to_string(e.unique_bytes_freed) +
-              " ledger_bytes=" + std::to_string(e.ledger_bytes));
+              " ledger_bytes=" + std::to_string(e.ledger_bytes) +
+              " checkpoint=" + std::to_string(e.checkpoint.value));
     } catch (...) {
     }
   }
@@ -1208,6 +1209,8 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
       entry->durable.reset();
     }
     bool restored = bool(live);
+    // The restored RAM or disk checkpoint, for the acquire line (0 if none).
+    cache::CheckpointId selected;
     if (live) {
       request.cached = found.selected->boundary;
       request.reply_starts = std::move(reply_starts);
@@ -1387,6 +1390,9 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         }
         if (restored) {
           request.cached = candidate.boundary;
+          selected = candidate.checkpoint
+                         ? candidate.checkpoint->Id()
+                         : candidate.durable->Manifest().checkpoint;
           const std::lock_guard lock(impl_->mutex);
           entry->durable = candidate.durable;
         }
@@ -1443,7 +1449,10 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                                  : request.cached   ? "ram"
                                                     : "none") +
                      " selected_tokens=" + std::to_string(request.cached) +
-                     " restored_bytes=" + std::to_string(request.restored));
+                     " restored_bytes=" + std::to_string(request.restored) +
+                     " checkpoint=" + std::to_string(selected.value) +
+                     " selection_reason=" +
+                     std::to_string(request.metrics.selection_reason));
     return lease;
   } catch (...) {
     if (lease)
