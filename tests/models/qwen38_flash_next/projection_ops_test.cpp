@@ -1003,8 +1003,8 @@ void CheckSmallProjection(q::WeightType type, unsigned rows, unsigned cols) {
     }
   }
   for (const unsigned n :
-       {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U,
-        31U, 32U, 33U, tokens}) {
+       {1U,  2U,  3U,  4U,  5U,  6U,  7U,  8U,  9U,  10U,
+        11U, 12U, 13U, 14U, 15U, 16U, 31U, 32U, 33U, tokens}) {
     CheckHip(hipMemset(dy, 0xA5, batch.size() * sizeof(float)),
              "small output poison");
     q::SmallGemm(dw, type, dx, dy, n, rows, cols, nullptr);

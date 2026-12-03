@@ -1248,8 +1248,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   // A 9-16-row verification keeps every row's logits on the device; the
   // host copy takes them in pieces of max_logit_rows (Forward).
-  s.logits = f32(static_cast<std::size_t>(std::max(
-                     e->options_.max_logit_rows, e->verify_rows_)) *
+  s.logits = f32(static_cast<std::size_t>(
+                     std::max(e->options_.max_logit_rows, e->verify_rows_)) *
                  c.vocab_size);
   {
     void* control = nullptr;
