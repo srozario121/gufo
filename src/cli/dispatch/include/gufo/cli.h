@@ -240,6 +240,7 @@ typedef struct GufoCliServeLlm {
   bool draft_tokens_given;
   bool min_draft_tokens_given;
   bool prefill_chunk_given;
+  GufoCliUnsigned draft_tokens;
   GufoCliUnsigned max_pending_requests;
   GufoCliUnsigned max_pending_requests_per_client;
   GufoCliUnsigned request_timeout_ms;

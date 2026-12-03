@@ -39,6 +39,8 @@ pub struct GufoCliServeLlm {
     pub draft_tokens_given: bool,
     pub min_draft_tokens_given: bool,
     pub prefill_chunk_given: bool,
+    /// `--draft-tokens`: the Flash-Next draft limit; other models ignore it.
+    pub draft_tokens: GufoCliUnsigned,
     pub max_pending_requests: GufoCliUnsigned,
     pub max_pending_requests_per_client: GufoCliUnsigned,
     pub request_timeout_ms: GufoCliUnsigned,
@@ -77,6 +79,7 @@ pub(crate) struct Config {
     pub draft_tokens_given: bool,
     pub min_draft_tokens_given: bool,
     pub prefill_chunk_given: bool,
+    pub draft_tokens: Option<u64>,
     pub max_pending_requests: Option<u64>,
     pub max_pending_requests_per_client: Option<u64>,
     pub request_timeout_ms: Option<u64>,
@@ -123,6 +126,7 @@ impl Config {
             draft_tokens_given: self.draft_tokens_given,
             min_draft_tokens_given: self.min_draft_tokens_given,
             prefill_chunk_given: self.prefill_chunk_given,
+            draft_tokens: unsigned(self.draft_tokens),
             max_pending_requests: unsigned(self.max_pending_requests),
             max_pending_requests_per_client: unsigned(self.max_pending_requests_per_client),
             request_timeout_ms: unsigned(self.request_timeout_ms),
@@ -142,6 +146,8 @@ impl Config {
 }
 
 const DEPRECATED_DRAFT: &[u8] = b"Deprecated and ignored: each model sets its draft length";
+const DRAFT_TOKENS: &[u8] =
+    b"The Flash-Next MTP draft limit (1..14, default 7; DFlash2 at most 7); ignored by other models";
 const TRACE_HELP: &[u8] = b"Append text request bodies, rendered prompts, generated text and \
 replies to PATH as JSON Lines; the file holds client content";
 
@@ -313,7 +319,7 @@ sidecar)",
             Kind::Bytes,
         );
         let draft_tokens =
-            add(b"-d", b"--draft-tokens", b"N", DEPRECATED_DRAFT, SPECULATIVE, Kind::Unsigned);
+            add(b"-d", b"--draft-tokens", b"N", DRAFT_TOKENS, SPECULATIVE, Kind::Unsigned);
         let min_draft_tokens =
             add(b"", b"--min-draft-tokens", b"N", DEPRECATED_DRAFT, SPECULATIVE, Kind::Unsigned);
         let prefill_chunk = add(
@@ -502,6 +508,7 @@ impl Options {
             draft_tokens_given: parsed.flag(self.draft_tokens),
             min_draft_tokens_given: parsed.flag(self.min_draft_tokens),
             prefill_chunk_given: parsed.flag(self.prefill_chunk),
+            draft_tokens: parsed.unsigned(self.draft_tokens),
             max_pending_requests: parsed.unsigned(self.max_pending),
             max_pending_requests_per_client: parsed.unsigned(self.max_pending_per_client),
             request_timeout_ms: parsed.unsigned(self.request_timeout),

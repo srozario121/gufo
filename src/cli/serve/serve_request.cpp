@@ -75,6 +75,7 @@ server::TextServeConfig TextOf(const GufoCliServeLlm& options) {
   text.draft_tokens_given = options.draft_tokens_given;
   text.min_draft_tokens_given = options.min_draft_tokens_given;
   text.prefill_chunk_given = options.prefill_chunk_given;
+  Set(options.draft_tokens, &text.draft_tokens);
   Set(options.max_pending_requests, &text.max_pending_requests);
   // Defaults to --max-pending unless supplied.
   text.max_pending_requests_per_client = text.max_pending_requests;

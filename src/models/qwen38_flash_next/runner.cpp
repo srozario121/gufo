@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -932,6 +933,10 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
       .decode_concurrency = DecodeConcurrencyForSessions(options.session_count),
       .rope_scaling = rope_scaling,
   };
+  // The served limit (serve --draft-tokens for Flash-Next; otherwise the
+  // provider default of seven).
+  if (use_mtp && options.speculative.max_draft_tokens != 0)
+    model_options.max_draft_tokens = options.speculative.max_draft_tokens;
   // Before the weights load, as the serve flags' own validation is.
   if (!ApplyDraftVocabOptions(options.provider_options, use_mtp, &model_options,
                               error))
@@ -989,6 +994,20 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
            rows > 8 && fit(rows) == mem::SessionFit::Kind::kRefused;)
         rows -= 8;
     model->LimitCopyRows(rows);
+  }
+  if (use_mtp) {
+    // The widest verification, which bounds an MTP chain past seven drafts
+    // as well as a copy (a chain of `limit` drafts needs limit + 1 rows).
+    const auto rows = model->MaxCopyRows();
+    const auto limit = model_options.max_draft_tokens;
+    std::cerr << "[mtp-depth] max_copy_rows=" << rows
+              << " draft_limit=" << limit << " sessions="
+              << std::max<std::size_t>(options.session_count, 1) << "\n";
+    if (limit > kMaxBatchedMtpDraftTokens && rows < limit + 1)
+      std::cerr << "[mtp-depth] WARNING max_copy_rows=" << rows
+                << " is below the " << (limit + 1) << " rows a chain of "
+                << limit << " drafts needs: chains are cut to " << rows
+                << " rows\n";
   }
   Fingerprints ids{options.disk_cache.model_artifact_fingerprint,
                    options.disk_cache.draft_model_artifact_fingerprint};
