@@ -485,6 +485,43 @@ GUFO_DISPATCH_TELEMETRY=1 ./build/gpu-test/gufo-kernel-bench ...
 Telemetry is diagnostic JSONL. It records semantic dispatch decisions and
 must not contain prompts, tokens, model paths, or machine identity.
 
+### Qwen3.8 Flash-Next non-blocking compute streams
+
+The executor's `stream_`, `side_stream_` and `prefetch_stream_`
+(`src/models/qwen38_flash_next/kernels/rocm/executor.cpp`, `Executor::Create`)
+are `hipStreamNonBlocking`, like the snapshot, transfer, vision and upload
+streams. On a blocking stream every launch, memset and copy checks the legacy
+null stream (`hip::Device::WaitActiveStreams`) and enqueues a marker waiting on
+its last command while that is unretired: about 11 ms per eager wide-verify
+cycle on v0.34.0. The kernels, their order and their results are unchanged;
+only the implicit ordering against the null stream is gone, so every
+null-stream use the compute streams depend on is ordered explicitly:
+
+- `Alloc`'s zero fill (`hipMemset` on the null stream) runs only in
+  `Executor::Create` and `Executor::CreateSession`. Create synchronizes the
+  device (checked, `executor init`) before `CalibrateDecodeOverlap`, the first
+  work on the compute streams; CreateSession already synchronizes the device
+  (`session init`) after the session state's fixed-buffer clears.
+- Session state regions without virtual memory management clear on the null
+  stream and synchronize it themselves (`runtime/hip/state_region.cpp`).
+- The lazily grown buffers (rollback rows, the GatedDeltaNet ring, wide
+  segments and controls) come from `hip::AllocateDevice` with no zero fill;
+  the rollback table upload is `hipMemcpyAsync` on `stream_`.
+- `CalibrateDecodeOverlap`'s `hipMemcpy` into the scratch is startup only,
+  after the device synchronize and host-synchronous.
+- `RestoreSnapshot`'s non-forked upload is `hipMemcpyAsync` on `stream_`
+  followed by `hipStreamSynchronize(stream_)` (the synchronous `hipMemcpy`'s
+  bytes, kind and blocking behaviour). Forked restores use the snapshot
+  transfer streams.
+- Model load (`device_model.cpp`, including the draft-head sketch's
+  `hipMemsetAsync(..., nullptr)`) runs before `Executor::Create` and is fenced
+  by its own synchronizes, and again by Create's.
+- The weight prefetch forks from `stream_` and joins it with events
+  (`prefetch_fork_`, `prefetch_done_`), so it needs no null-stream ordering.
+
+`qwen38_flash_next.wide_verification` and `qwen38_flash_next.decode_graph`
+check the three streams' flags with `hipStreamGetFlags`.
+
 ## Promotion Gates
 
 A performance change is retained only when:
