@@ -1,8 +1,18 @@
 // CPU policy replay, with measured aggregate payload sizes and no numerical
 // claims. Input is produced by retention_trace.py from the pinned RFC archive.
+//
+// --server-pool models the served Flash-Next cache instead of a bare ledger:
+// payloads take whole 64 KiB pages of a backing pool sized as
+// ContinuationLayout::BackingPlan sizes it (nine tenths of the budget, less
+// page metadata), the rows split into its chunked components (tokens, the
+// attention rows, pooled keys every 1,024 tokens), and each turn's admitted
+// grid points are protected from that turn's later captures, as
+// ComponentTextCache's edit boundaries are.
 #include <cassert>
+#include <cstring>
 #include <fstream>
 #include <iostream>
+#include <string>
 
 #include "src/runtime/cache/retention.hpp"
 #include "tests/runtime/cache/fake_adapter.hpp"
@@ -40,17 +50,61 @@ struct Log final : RetentionEventSink {
 };
 }  // namespace
 int main(int argc, char** argv) {
-  if (argc != 2 && argc != 4)
+  // Optional prefill and restore costs (two numbers), then optional
+  // --server-pool.
+  const bool server =
+      argc >= 3 && std::strcmp(argv[argc - 1], "--server-pool") == 0;
+  const int numbers = argc - (server ? 1 : 0);
+  if (numbers != 2 && numbers != 4)
     return 2;
   std::size_t fixed{}, row{}, budget{}, requests{};
   if (!(std::cin >> fixed >> row >> budget >> requests))
     return 2;
-  const std::array<ComponentDescriptor, 2> descriptors{
-      {{{1}, 1, ComponentKind::kAppendRows, row, 2048, 0},
-       {{2}, 1, ComponentKind::kPrivateState, 0, 0, fixed}}};
-  const CostEstimate cost{argc == 4 ? std::stod(argv[2]) : 0.000573457239,
-                          argc == 4 ? std::stod(argv[3]) : 0.000058015348, 96e9,
-                          3.3e9};
+  // Flash-Next rows: 4-byte tokens, 64 bytes a token of pooled keys in
+  // 1,024-token chunks, the rest attention rows; all in 256-row chunks.
+  constexpr std::size_t kTokenBytes = 4, kPooledBytes = 64;
+  if (server && row <= kTokenBytes + kPooledBytes)
+    return 2;
+  const std::vector<ComponentDescriptor> descriptors =
+      server
+          ? std::vector<ComponentDescriptor>{{{1},
+                                              1,
+                                              ComponentKind::kAppendRows,
+                                              kTokenBytes,
+                                              256,
+                                              0},
+                                             {{3},
+                                              1,
+                                              ComponentKind::kAppendRows,
+                                              row - kTokenBytes - kPooledBytes,
+                                              256,
+                                              0},
+                                             {{4},
+                                              1,
+                                              ComponentKind::kAppendRows,
+                                              kPooledBytes,
+                                              1024,
+                                              0},
+                                             {{2},
+                                              1,
+                                              ComponentKind::kPrivateState,
+                                              0,
+                                              0,
+                                              fixed}}
+          : std::vector<ComponentDescriptor>{
+                {{1}, 1, ComponentKind::kAppendRows, row, 2048, 0},
+                {{2}, 1, ComponentKind::kPrivateState, 0, 0, fixed}};
+  // ContinuationLayout::BackingPlan: 64 KiB pages and 1 KiB of metadata a
+  // page in nine tenths of the budget less 4 MiB.
+  constexpr std::size_t kPage = 65536;
+  const auto planned =
+      budget > (4ULL << 20) ? (budget - (4ULL << 20)) / 10 * 9 : 0;
+  const std::size_t pool_bytes =
+      planned > 4096 ? (planned - 4096) / (kPage + 1024) * kPage : 0;
+  auto pool_used = std::make_shared<std::size_t>(0);
+  const CostEstimate cost{numbers == 4 ? std::stod(argv[2]) : 0.000573457239,
+                          numbers == 4 ? std::stod(argv[3]) : 0.000058015348,
+                          96e9, 3.3e9};
   std::ofstream requests_file(std::string(argv[1]) + ".requests.csv");
   if (!requests_file)
     throw std::runtime_error("cannot open request replay log");
@@ -103,6 +157,9 @@ int main(int argc, char** argv) {
       total_seconds += estimated;
       requests_file << log.request << ',' << count << ',' << reused << ','
                     << count - reused << ',' << estimated << '\n';
+      // This turn's admitted grid points (ComponentTextCache's edit
+      // boundaries), protected from its later captures.
+      std::vector<CheckpointId> edits;
       std::vector<Rows> retained;
       for (const auto& c : lookup.candidates)
         retained.push_back(c.boundary);
@@ -133,8 +190,9 @@ int main(int argc, char** argv) {
                              : candidate.boundary == count && stable < count
                                  ? RetentionPurpose::kRetry
                                  : RetentionPurpose::kContinuation;
-        const std::vector<ComponentPosition> positions{{{1}, prefix.size()},
-                                                       {{2}, prefix.size()}};
+        std::vector<ComponentPosition> positions;
+        for (const auto& d : descriptors)
+          positions.push_back({d.id, prefix.size()});
         RetentionRequest request{
             prefix, {1}, {}, purpose, std::min<Rows>(stable, prefix.size()),
             source};
@@ -142,22 +200,44 @@ int main(int argc, char** argv) {
         request.reused = reused != 0;
         request.reused_tokens = reused;
         request.turn = log.request + 1;
-        (void)policy->Admit(request, [&] {
-          return history.Capture(
-              {prefix,
-               InputIdentity(prefix.size()),
-               {{{1}, prefix.size()}, {{2}, prefix.size()}},
-               candidate.purpose,
-               3},
+        if (server)
+          request.protected_checkpoints = edits;
+        std::shared_ptr<const Checkpoint> admitted;
+        const bool kept = policy->Admit(request, [&] {
+          admitted = history.Capture(
+              {prefix, InputIdentity(prefix.size()), positions,
+               candidate.purpose, 3},
               [&](const PayloadRequest& r) {
+                if (!server) {
+                  auto pool =
+                      ledger.Reserve(ResourceCategory::kBackingFree, r.bytes)
+                          .Convert();
+                  auto charge = pool.ReserveBacking(r.category).Convert();
+                  return Payload::Committed(std::move(charge),
+                                            std::make_shared<int>(0));
+                }
+                // Whole pages from the pool; exhaustion lets retention
+                // reclaim and the capture retry, as CanFit/TryAcquire do.
+                const auto bytes = (r.bytes + kPage - 1) / kPage * kPage;
+                if (*pool_used + bytes > pool_bytes)
+                  throw ResourceExhausted();
                 auto pool =
-                    ledger.Reserve(ResourceCategory::kBackingFree, r.bytes)
+                    ledger.Reserve(ResourceCategory::kBackingFree, bytes)
                         .Convert();
                 auto charge = pool.ReserveBacking(r.category).Convert();
-                return Payload::Committed(std::move(charge),
-                                          std::make_shared<int>(0));
+                *pool_used += bytes;
+                return Payload::Committed(
+                    std::move(charge),
+                    std::shared_ptr<int>(new int(0),
+                                         [pool_used, bytes](int* p) {
+                                           *pool_used -= bytes;
+                                           delete p;
+                                         }));
               });
+          return admitted;
         });
+        if (server && kept && purpose == RetentionPurpose::kHistory)
+          edits.push_back(admitted->Id());
       }
     }
     final_payload = policy->RetainedPayloadBytes();
@@ -179,5 +259,6 @@ int main(int argc, char** argv) {
             << ",\"required_splits\":" << required_splits
             << ",\"optional_splits\":" << optional_splits
             << ",\"final_records\":" << final_records
-            << ",\"final_payload_bytes\":" << final_payload << "}\n";
+            << ",\"final_payload_bytes\":" << final_payload
+            << ",\"pool_bytes\":" << (server ? pool_bytes : 0) << "}\n";
 }
