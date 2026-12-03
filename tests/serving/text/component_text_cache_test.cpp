@@ -929,8 +929,7 @@ void PromptTargetBeforeGridKeepsItsPurpose() {
   const auto log = output.str();
   assert(log.find("event=acquire reuse=none selected_tokens=0 "
                   "restored_bytes=0 remapped_bytes=0 checkpoint=0 "
-                  "selection_reason=") !=
-         std::string::npos);
+                  "selection_reason=") != std::string::npos);
   const auto admitted = log.find(" tokens=2000 purpose=");
   assert(admitted != std::string::npos);
   const auto checkpoint = log.find(" checkpoint=", admitted);

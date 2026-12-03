@@ -1001,8 +1001,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     const auto rows = model->MaxCopyRows();
     const auto limit = model_options.max_draft_tokens;
     std::cerr << "[mtp-depth] max_copy_rows=" << rows
-              << " draft_limit=" << limit << " sessions="
-              << std::max<std::size_t>(options.session_count, 1) << "\n";
+              << " draft_limit=" << limit
+              << " sessions=" << std::max<std::size_t>(options.session_count, 1)
+              << "\n";
     if (limit > kMaxBatchedMtpDraftTokens && rows < limit + 1)
       std::cerr << "[mtp-depth] WARNING max_copy_rows=" << rows
                 << " is below the " << (limit + 1) << " rows a chain of "
