@@ -411,7 +411,9 @@ std::size_t RetentionPolicy::Victim(const RetentionRequest& r,
       r.tokens.size() - records_[source].checkpoint->Boundary() <=
           kRetryFraming &&
       Prefix(records_[source].checkpoint->Tokens(), r.tokens);
-  const auto eligible = [&](std::size_t i) {
+  // own: this turn's protected boundary, offered only in place of another
+  // conversation's last copy (below).
+  const auto eligible = [&](std::size_t i, bool own = false) {
     // Byte admission for an edit boundary must not starve behind last copies
     // of older families. A short resumed tail may also replace covered history
     // to retain its complete retry state; faster captures can otherwise fill
@@ -427,9 +429,9 @@ std::size_t RetentionPolicy::Victim(const RetentionRequest& r,
             ? 2
             : MaxRank(r.purpose);
     if (!records_[i].checkpoint || Persisting(i) ||
-        std::ranges::find(r.protected_checkpoints,
-                          records_[i].checkpoint->Id()) !=
-            r.protected_checkpoints.end())
+        (std::ranges::find(r.protected_checkpoints,
+                           records_[i].checkpoint->Id()) !=
+         r.protected_checkpoints.end()) != own)
       return false;
     const auto level = priority(i);
     if (level <= maximum)
@@ -527,6 +529,37 @@ std::size_t RetentionPolicy::Victim(const RetentionRequest& r,
     }
     if (covered != limit_)
       target = covered;
+  }
+  // This turn's own edit boundaries are protected from its later captures,
+  // but not at the price of another long conversation's last copy. A
+  // boundary on the incoming prompt's path is covered by the capture in
+  // flight; losing it costs only an edited prompt's resume point, while the
+  // other conversation would prefill thousands of tokens again. Four 34k
+  // prompts whose last copies fill the backing pool otherwise lose one a
+  // round to the cold turn's grid points. Short conversations still give way
+  // to the current turn's edit boundaries (CurrentTurnKeepsItsEditBoundaries).
+  constexpr Rows kLongConversation = 4096;
+  if (!record_pressure && target != limit_ && order[0] >= 2 &&
+      records_[target].below.none() &&
+      records_[target].checkpoint->Boundary() >= kLongConversation &&
+      !Prefix(records_[target].checkpoint->Tokens(), r.tokens)) {
+    std::size_t own = limit_;
+    std::array<std::uint64_t, 4> own_order{};
+    for (std::size_t i = 0; i < limit_; ++i) {
+      if (i == source || !eligible(i, true))
+        continue;
+      const auto& e = *records_[i].checkpoint;
+      if (e.Compatibility() != r.compatibility || e.Input() != r.input ||
+          e.Boundary() >= r.tokens.size() || !Prefix(e.Tokens(), r.tokens))
+        continue;
+      const auto candidate = PressureOrder(i, r, priority(i));
+      if (own == limit_ || candidate < own_order) {
+        own = i;
+        own_order = candidate;
+      }
+    }
+    if (own != limit_)
+      target = own;
   }
   if (target == limit_ && replaces_source)
     return source;
