@@ -1073,18 +1073,27 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   if (e->has_mtp() && !Check(gufo::hip::PrepareBatchedGPUArgmax(),
                              "MTP argmax preparation", error_msg))
     return nullptr;
-  if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
+  // Non-blocking, like every other serving stream: on a blocking stream each
+  // launch, memset and copy checks the legacy null stream and, while that
+  // stream's last command is unretired, enqueues a marker waiting on it (about
+  // 11 ms per eager wide-verify cycle). Null-stream work that these streams
+  // read is fenced explicitly instead (Alloc's zero fills: below and in
+  // CreateSession; RestoreSnapshot's upload runs on stream_).
+  if (!Check(hipStreamCreateWithFlags(&e->stream_, hipStreamNonBlocking),
+             "hipStreamCreate", error_msg)) {
     return nullptr;
   }
   if (!Check(hipEventCreateWithFlags(&e->counts_ready_, hipEventDisableTiming),
              "expert counts event", error_msg) ||
-      !Check(hipStreamCreate(&e->side_stream_), "side stream", error_msg) ||
+      !Check(hipStreamCreateWithFlags(&e->side_stream_, hipStreamNonBlocking),
+             "side stream", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->side_start_, hipEventDisableTiming),
              "side stream fork event", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->side_done_, hipEventDisableTiming),
              "side stream join event", error_msg) ||
-      !Check(hipStreamCreate(&e->prefetch_stream_), "prefetch stream",
-             error_msg) ||
+      !Check(
+          hipStreamCreateWithFlags(&e->prefetch_stream_, hipStreamNonBlocking),
+          "prefetch stream", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->prefetch_fork_, hipEventDisableTiming),
              "prefetch fork event", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->prefetch_done_, hipEventDisableTiming),
@@ -1364,6 +1373,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     if (e->prompt_layer_hook_)
       e->prompt_layers_ = layers;
   }
+  // Alloc's zero fills (and any load-time work) ran on the null stream, which
+  // the non-blocking compute streams do not wait for: land them before the
+  // first pass reads the scratch.
+  if (!Check(hipDeviceSynchronize(), "executor init", error_msg))
+    return nullptr;
   if (!e->CalibrateDecodeOverlap(error_msg))
     return nullptr;
   // The weight prefetch adds cross-stream dependencies of the same kind as
@@ -5736,8 +5750,12 @@ bool Executor::RestoreSnapshot(Session& session,
       fork_transfer->Enqueue(device, source, bytes, kind);
       return true;
     }
-    return Check(hipMemcpy(device, source, bytes, hipMemcpyHostToDevice), what,
-                 error_msg);
+    // On stream_, which the legacy null stream no longer orders against, and
+    // synchronized, as the synchronous hipMemcpy was.
+    return Check(hipMemcpyAsync(device, source, bytes, hipMemcpyHostToDevice,
+                                stream_),
+                 what, error_msg) &&
+           Check(hipStreamSynchronize(stream_), what, error_msg);
   };
 
   if (WalkSnapshot(
