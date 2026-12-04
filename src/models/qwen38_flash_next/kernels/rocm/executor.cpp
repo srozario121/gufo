@@ -4731,8 +4731,21 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   selected_logits_ = nullptr;
   wide_rows_ = 0;
   DropReadyQ8();
+  verify_segment_count_ = 0;
+  // A pass of 9..kWide16Rows verification rows runs as segments (below);
+  // nothing outside it sees them.
+  struct ClearSegments {
+    const Executor* executor;
+    ~ClearSegments() { executor->verify_segment_count_ = 0; }
+  } clear_segments{this};
   const Config& c = config();
   const auto n = static_cast<std::uint32_t>(tokens.size());
+  // One pass of 9..max_verify_rows() verification rows (item 94): the
+  // decode arithmetic over every row, with attention, GatedDeltaNet and PLE
+  // in eight-row segments, as ForwardWide verifies such a chain.
+  const bool wide16 = speculative && n > kVecBatch &&
+                    n > options_.max_speculative && n <= verify_rows_ &&
+                    session.mtp_enabled_ && n <= max_copy_rows();
   for (std::size_t i = 0; i < checkpoints.size(); ++i) {
     const auto* checkpoint = checkpoints[i];
     if (checkpoints.size() > kMaxPassCheckpoints || checkpoint == nullptr ||
@@ -4746,7 +4759,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     }
   }
   if (n == 0 || n > pass_rows() ||
-      (speculative && n > options_.max_speculative)) {
+      (speculative && n > options_.max_speculative && !wide16)) {
     AssignError(error_msg, "token batch is empty or exceeds the batch limit");
     return false;
   }
@@ -4773,7 +4786,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   head_last_x_ = s_.mixed;
   head_last_out_ = s_.logits;
   head_last_rows_ = n_logits;
-  if (n_logits > n || n_logits > options_.max_logit_rows) {
+  if (n_logits > n || (n_logits > options_.max_logit_rows && !wide16)) {
     AssignError(error_msg, "requested logit rows exceed the batch or limit");
     return false;
   }
@@ -4800,8 +4813,23 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                 "MTP must consume the preceding frontier before prefill");
     return false;
   }
-  if (speculative && !EnsureRollback(session, n - 1, error_msg))
+  if (speculative &&
+      !EnsureRollback(session, std::min(n, kVecBatch) - 1, error_msg))
     return false;
+  if (wide16) {
+    // Segment 1 rolls back through executor-owned rows (Rollback), and every
+    // proper prefix keeps its n-gram window.
+    if (session.ngram_snapshots_.size() < n - 1)
+      session.ngram_snapshots_.resize(n - 1);
+    if (!EnsureWideSegments((n - 1) / kVecBatch, error_msg))
+      return false;
+    if (verify_controls_host_ == nullptr &&
+        !Check(host_allocations_.Allocate(
+                   &verify_controls_host_,
+                   verify_segments_.size() * sizeof(Session::Control)),
+               "pinned verification controls", error_msg))
+      return false;
+  }
   // Failed eager/captured work can still be reading pinned inputs. Drain it
   // before another request reuses those buffers; successful forwards already
   // synchronize below and need no additional wait.
@@ -4891,6 +4919,32 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // Sparse selection only changes the result once a query can see more
   // than the token budget; every layer of this model shares one ratio.
   const bool sparse = c.compress_ratio > 0 && start_pos + n > c.indexer_top_k;
+  if (wide16) {
+    std::uint32_t blocks = session.blocks_;
+    for (std::uint32_t first = 0, s = 0; first < n; first += kVecBatch, ++s) {
+      auto& seg = verify_segments_[s];
+      seg.first = first;
+      seg.count = std::min(kVecBatch, n - first);
+      seg.start = start_pos + first;
+      seg.blocks = blocks;
+      const auto end = seg.start + seg.count;
+      seg.sparse = c.compress_ratio > 0 && end > c.indexer_top_k;
+      seg.complete = c.compress_ratio > 0 ? end / c.compress_ratio : 0;
+      if (s == 0) {
+        seg.control = session.control_;
+      } else {
+        verify_controls_host_[s] = *control_host_;
+        verify_controls_host_[s].position = seg.start;
+        verify_controls_host_[s].blocks = seg.blocks;
+        seg.control = wide_controls_ + s;
+      }
+      if (seg.sparse)
+        blocks = seg.complete;
+      verify_segment_count_ = s + 1;
+    }
+  }
+  // The vector routes take every row of a wide verification.
+  const VectorWidth vector_width(wide16 ? verify_rows_ : vector_rows);
   const std::uint32_t complete =
       c.compress_ratio > 0 ? (start_pos + n) / c.compress_ratio : 0;
   const std::uint32_t pool_grid =
@@ -4947,9 +5001,30 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     session.chain_rows_ += n;
   }
   session.chain_spec_ = chain && speculative;
-  if (n_logits > 0 && logits != nullptr) {
+  if (n_logits > 0 && logits != nullptr &&
+      n_logits <= options_.max_logit_rows) {
     std::copy_n(logits_host_, static_cast<std::size_t>(n_logits) * c.vocab_size,
                 logits);
+  }
+  // A wide verification's logits stay on the device (s_.logits); the pinned
+  // staging buffer holds max_logit_rows rows, so they download in pieces.
+  for (std::uint32_t first = 0; logits != nullptr &&
+                                n_logits > options_.max_logit_rows &&
+                                first < n_logits;
+       first += options_.max_logit_rows) {
+    const std::size_t count =
+        std::size_t{std::min(options_.max_logit_rows, n_logits - first)} *
+        c.vocab_size;
+    if (!Check(hipMemcpyAsync(logits_host_,
+                              s_.logits + std::size_t{first} * c.vocab_size,
+                              count * sizeof(float), hipMemcpyDeviceToHost,
+                              stream_),
+               "wide verification logits", error_msg) ||
+        !Check(hipStreamSynchronize(stream_), "wide verification logits",
+               error_msg))
+      return false;
+    std::copy_n(logits_host_, count,
+                logits + std::size_t{first} * c.vocab_size);
   }
 
   session.position_ += n;
@@ -5137,6 +5212,15 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                "token upload", error_msg)) {
       return false;
     }
+    // A wide verification's later segment reads its own position.
+    for (std::uint32_t s = 1; s < verify_segment_count_; ++s) {
+      if (!Check(hipMemcpyAsync(verify_segments_[s].control,
+                                verify_controls_host_ + s,
+                                sizeof(Session::Control), hipMemcpyHostToDevice,
+                                stream_),
+                 "segment control upload", error_msg))
+        return false;
+    }
     EmbedTokens(model_->token_embd().data, SmallType(model_->token_embd().type),
                 s_.tokens, s_.res, n, c.hidden_size, c.hc_count, stream_);
     session.vision_input_.Inject(s_.res, start_pos, n, c.hidden_size,
@@ -5155,8 +5239,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         !PromptLayer(il, n, &view, error_msg))
       return false;
     const DeviceLayer& l = *view;
-    if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, speculative, error_msg,
-                                 embeddings_ready, checkpoints)) {
+    const bool segmented = verify_segment_count_ > 1;
+    if (c.IsPleLayer(il) &&
+        !(segmented
+              ? WideVerifyPle(l, session, embeddings_ready, error_msg)
+              : Ple(l, session, n, s_.res, speculative, error_msg,
+                    embeddings_ready, checkpoints))) {
       return false;
     }
     // Both stacked SSM projections consume the same F16 input. Avoid writing
@@ -5176,7 +5264,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const bool last_attention = WidePrefill(n) && !session.mtp_enabled_ &&
                                 il + 1 == c.num_layers && n_logits == 1 &&
                                 checkpoints.empty();
-    if (l.linear) {
+    if (segmented) {
+      if (!WideVerifyMixer(l, il, session, error_msg))
+        return false;
+    } else if (l.linear) {
       GdnCheckpoint capture;
       for (const auto* checkpoint : checkpoints) {
         capture.state[capture.count] = checkpoint->state->linear_[il].state;
@@ -5324,11 +5415,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   }
   // Prefill catches up immediately from shared scratch. Only the short tail
   // needed across calls belongs to this session.
+  // A wide verification keeps every row, as ForwardWide does.
   const auto kept =
-      std::min(!checkpoints.empty() && checkpoints.back()->tokens < n
-                   ? n - checkpoints.back()->tokens
-                   : n,
-               options_.max_speculative);
+      verify_segment_count_ > 1
+          ? n
+          : std::min(!checkpoints.empty() && checkpoints.back()->tokens < n
+                         ? n - checkpoints.back()->tokens
+                         : n,
+                     options_.max_speculative);
   if (session.mtp_enabled_ &&
       !Check(hipMemcpyAsync(
                  session.mtp_.target_hidden,
@@ -5372,7 +5466,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                "deferred head flags download", error_msg)) {
       return false;
     }
-    if (download_logits &&
+    // Wider verifications download in pieces after the pass (Forward).
+    if (download_logits && n_logits <= options_.max_logit_rows &&
         !Check(hipMemcpyAsync(logits_host_, s_.logits,
                               static_cast<std::size_t>(n_logits) *
                                   c.vocab_size * sizeof(float),
@@ -5458,6 +5553,136 @@ bool Executor::MaterializeGdn(const Session& session, std::string* error_msg,
   }
   return Check(hipGetLastError(), "state rollback", error_msg) &&
          Check(hipStreamSynchronize(stream_), "state rollback", error_msg);
+}
+
+bool Executor::WideVerifyPle(const DeviceLayer& l, Session& session,
+                             bool embeddings_ready,
+                             std::string* error_msg) const {
+  // ForwardWide's PLE segments: segment 1 starts from the history segment 0
+  // left, kept for a rollback to its first row, and snapshots its own rows.
+  const Config& c = config();
+  const Scratch base = s_;
+  struct RestoreScratch {
+    const Executor* executor;
+    Scratch scratch;
+    ~RestoreScratch() { executor->UseScratch(scratch); }
+  } restore{this, base};
+  for (std::uint32_t s = 0; s < verify_segment_count_; ++s) {
+    const auto& seg = verify_segments_[s];
+    UseScratch(RowScratch(base, seg.first));
+    if (s == 0) {
+      if (!Ple(l, session, seg.count, s_.res, true, error_msg,
+               embeddings_ready))
+        return false;
+      continue;
+    }
+    auto& wide = wide_segments_[s - 1];
+    if (!Check(hipMemcpyAsync(wide.ple_start, session.ple_history_,
+                              std::size_t{c.PleConvHistory()} * c.HcDim() *
+                                  sizeof(float),
+                              hipMemcpyDeviceToDevice, stream_),
+               "segment PLE start", error_msg))
+      return false;
+    std::swap(session.ple_snapshots_, wide.ple);
+    bool ok = false;
+    try {
+      ok = Ple(l, session, seg.count, s_.res, true, error_msg, true);
+    } catch (...) {
+      std::swap(session.ple_snapshots_, wide.ple);
+      throw;
+    }
+    std::swap(session.ple_snapshots_, wide.ple);
+    if (!ok)
+      return false;
+  }
+  return true;
+}
+
+bool Executor::WideVerifyMixer(const DeviceLayer& l, std::uint32_t il,
+                               Session& session,
+                               std::string* error_msg) const {
+  // The projections read their weights once for every row (the vector
+  // routes at the pass width); each segment then runs an ordinary
+  // verification's GatedDeltaNet or attention core, as ForwardWide's do.
+  const Config& c = config();
+  const Scratch base = s_;
+  struct RestoreScratch {
+    const Executor* executor;
+    Scratch scratch;
+    ~RestoreScratch() { executor->UseScratch(scratch); }
+  } restore{this, base};
+  const std::uint32_t n =
+      verify_segments_[verify_segment_count_ - 1].first +
+      verify_segments_[verify_segment_count_ - 1].count;
+  if (l.linear) {
+    // Dense quantizes a Q8_0 projection's input as the vector route needs
+    // it, and hands a weight with format_state to its stage.
+    if (!l.ssm_in.empty()) {
+      if (!Dense(l.ssm_in, base.mixed, base.qkvz, n, error_msg))
+        return false;
+    } else if (!Dense(l.ssm_qkv, base.mixed, base.qkv, n, error_msg) ||
+               !Dense(l.ssm_gate, base.mixed, base.z, n, error_msg)) {
+      return false;
+    }
+    if (!Dense(l.ssm_alpha_beta, base.mixed, base.alpha_beta, n, error_msg))
+      return false;
+    const std::size_t conv_bytes = std::size_t{c.ssm_conv_kernel - 1} *
+                                   c.SsmConvChannels() * sizeof(float);
+    const std::size_t state_bytes = std::size_t{c.ssm_num_v_heads} *
+                                    c.ssm_head_dim * c.ssm_head_dim *
+                                    sizeof(float);
+    for (std::uint32_t s = 0; s < verify_segment_count_; ++s) {
+      const auto& seg = verify_segments_[s];
+      UseScratch(RowScratch(base, seg.first));
+      auto state = session.linear_[il];
+      if (s != 0) {
+        // Keep the segment's starting state for a rollback that keeps every
+        // row before it; its own rows snapshot the later ones.
+        auto& wide = wide_segments_[s - 1];
+        if (!Check(hipMemcpyAsync(wide.conv_start[il], state.conv_state,
+                                  conv_bytes, hipMemcpyDeviceToDevice, stream_),
+                   "segment conv start", error_msg) ||
+            !Check(hipMemcpyAsync(wide.state_start[il], state.state,
+                                  state_bytes, hipMemcpyDeviceToDevice,
+                                  stream_),
+                   "segment state start", error_msg))
+          return false;
+        state.conv_snapshots = wide.conv[il];
+        state.state_snapshots = wide.state[il];
+      }
+      if (!LinearAttention(l, state, s_.mixed, s_.block_out, seg.count, true,
+                           error_msg, true, false))
+        return false;
+    }
+    UseScratch(base);
+    return Dense(l.ssm_out, base.gdn_out, base.block_out, n, error_msg);
+  }
+  if (!l.attn_qkv.empty()) {
+    if (!Dense(l.attn_qkv, base.mixed, base.qg, n, error_msg))
+      return false;
+  } else if (!Dense(l.attn_q, base.mixed, base.qg, n, error_msg) ||
+             !Dense(l.attn_k, base.mixed, base.k, n, error_msg) ||
+             !Dense(l.attn_v, base.mixed, base.v, n, error_msg)) {
+    return false;
+  }
+  for (std::uint32_t s = 0; s < verify_segment_count_; ++s) {
+    const auto& seg = verify_segments_[s];
+    auto view = RowScratch(base, seg.first);
+    if (l.attn_qkv.empty()) {
+      // Separate Q/gate rows have a shorter stride than the stacked buffer.
+      view.qg = base.qg + std::size_t{seg.first} * 2 * c.AttentionQDim();
+    }
+    UseScratch(view);
+    const auto pool =
+        seg.sparse && seg.complete > seg.blocks ? seg.complete - seg.blocks : 0;
+    if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out,
+                   seg.count, &seg.control->position, &seg.control->blocks,
+                   seg.start, pool, session.max_context_, seg.sparse,
+                   error_msg, false, true, false))
+      return false;
+  }
+  UseScratch(base);
+  return Dense(l.attn_out, base.ctx, base.block_out, n, error_msg);
 }
 
 bool Executor::Rollback(Session& session, std::uint32_t keep,
