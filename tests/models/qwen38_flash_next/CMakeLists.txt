@@ -38,6 +38,7 @@ add_qwen38_flash_next_test(rope_scaling_oracle
 add_qwen38_flash_next_test(prompt_lookup gufo_core "cpu")
 add_qwen38_flash_next_test(decode_switches gufo_core "cpu")
 add_qwen38_flash_next_test(mtp_depth gufo_core "cpu")
+add_qwen38_flash_next_test(head_trim gufo_core "cpu")
 
 add_executable(qwen38_flash_next_reference_probe EXCLUDE_FROM_ALL reference_probe.cpp)
 target_link_libraries(qwen38_flash_next_reference_probe PRIVATE
