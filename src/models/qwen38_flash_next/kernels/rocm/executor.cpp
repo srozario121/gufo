@@ -5044,6 +5044,13 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                 logits + std::size_t{first} * c.vocab_size);
   }
 
+  if (wide16) {
+    // The verification rows stay selected as after ForwardWide and
+    // SelectBatchLogits: wide row reads, and the greedy and sampled
+    // candidates in pieces of seven rows.
+    wide_rows_ = n;
+    selected_logits_ = s_.logits;
+  }
   session.position_ += n;
   if (sparse) {
     session.blocks_ = complete;
