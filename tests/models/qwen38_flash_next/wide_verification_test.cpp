@@ -12,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -450,6 +451,76 @@ void RequireExact(std::span<const float> expected,
     throw std::runtime_error(what);
 }
 
+// One Forward verification of 9..16 rows (item 94) warms, captures and
+// replays like a decode pass, through cut-back cycles: every pass is compared
+// with an eager oracle session, then both roll back to the same kept prefix.
+// From the short prompt the chains stay dense; past the budget every segment
+// is sparse. Skipped (and said so) when GUFO_DISABLE_WIDE16 is set.
+void WideGraphChecks(const Executor& exec) {
+  using Access = rocm::ExecutorTestAccess;
+  const auto& c = exec.config();
+  if (exec.max_verify_rows() < Executor::kWide16Rows) {
+    std::cout << "wide16 graphs skipped: max_verify_rows="
+              << exec.max_verify_rows() << '\n';
+    return;
+  }
+  std::string error;
+  for (const auto prompt_size : {4U, c.indexer_top_k + 8}) {
+    for (const std::uint32_t width : {9U, 12U, 15U, 16U}) {
+      auto eager = exec.CreateSession(gufo::core::SessionMode::kSpeculative,
+                                      128, &error);
+      auto replay = exec.CreateSession(gufo::core::SessionMode::kSpeculative,
+                                       128, &error);
+      if (!eager || !replay)
+        Throw("wide graph sessions", error);
+      std::vector<std::int32_t> prompt(prompt_size);
+      for (std::uint32_t i = 0; i < prompt_size; ++i)
+        prompt[i] = static_cast<std::int32_t>((i * 17 + 3) % c.vocab_size);
+      for (auto* session : {eager.get(), replay.get()}) {
+        if (!exec.Forward(*session, prompt, 0, nullptr,
+                          Executor::ForwardMode::kPrefill, &error))
+          Throw("wide graph prefill", error);
+      }
+      const std::array<std::uint32_t, 4> keeps{width, 3, 9, width - 1};
+      std::size_t graphs = 0;
+      for (std::uint32_t pass = 0; pass < keeps.size(); ++pass) {
+        std::vector<std::int32_t> tokens(width);
+        for (std::uint32_t i = 0; i < width; ++i)
+          tokens[i] = static_cast<std::int32_t>(
+              (pass * 53 + i * 23 + prompt_size) % c.vocab_size);
+        std::vector<float> expected(std::size_t{width} * c.vocab_size);
+        std::vector<float> actual(expected.size());
+        Access::EagerNext(*eager);
+        if (!exec.Forward(*eager, tokens, width, expected.data(),
+                          Executor::ForwardMode::kVerify, &error))
+          Throw("wide eager oracle", error);
+        Access::PoisonShared(exec, width);
+        if (!exec.Forward(*replay, tokens, width, actual.data(),
+                          Executor::ForwardMode::kVerify, &error))
+          Throw("wide graph candidate", error);
+        RequireExact(expected, actual,
+                     "wide eager/replay logits differ: width=" +
+                         std::to_string(width) +
+                         " pass=" + std::to_string(pass));
+        const auto count = Access::Graphs(*replay);
+        if ((pass == 0 && count != 0) || (pass == 1 && count == 0) ||
+            (pass > 1 && count != graphs))
+          throw std::runtime_error(
+              "wide fixture did not warm/capture/replay: width=" +
+              std::to_string(width));
+        graphs = count;
+        if (keeps[pass] < width &&
+            (!exec.Rollback(*eager, keeps[pass], &error) ||
+             !exec.Rollback(*replay, keeps[pass], &error)))
+          Throw("wide graph rollback", error);
+      }
+      std::cout << "wide16 graph width=" << width
+                << " sparse=" << (prompt_size > c.indexer_top_k)
+                << " eager/replay logits exact over cut-back cycles\n";
+    }
+  }
+}
+
 // Each width warms, captures and replays twice with different token histories.
 // Poisoning the shared output prevents an earlier eager/reference pass from
 // concealing a graph that omits the shared expert. The oracle is forced eager
@@ -516,6 +587,7 @@ void DecodeGraphChecks(const Executor& exec) {
       Access::CheckMoeCapture(exec, rows);
     Access::CheckMoeCapture(exec, 1, true);
   }
+  WideGraphChecks(exec);
 
   // Cancel the suffix capture after at least one layer has recorded MoE side
   // work (the overlapped layout is still forced). Prefix capture and
@@ -650,6 +722,133 @@ int WideChecks(const Executor& exec) {
   return failures == 0 ? 0 : 1;
 }
 
+/// One Forward verification of 9..16 rows (item 94) must give every row the
+/// logits of consecutive passes of at most eight rows, and of ForwardWide's
+/// pass over the same chain, and a rollback to any kept prefix must continue
+/// exactly as those passes cut back. From 2036 tokens the second segment
+/// alone crosses the sparse budget; from 2045 both segments are sparse.
+int Wide16Checks(const Executor& exec) {
+  const auto vocab = exec.config().vocab_size;
+  if (exec.max_verify_rows() != Executor::kWide16Rows)
+    throw std::runtime_error("fixture executor does not verify 16 rows");
+  std::string error;
+  int failures = 0;
+  const auto prefill = [&](std::uint32_t length) {
+    auto session =
+        exec.CreateSession(gufo::core::SessionMode::kSpeculative, 2304, &error);
+    if (!session)
+      Throw("wide16 session", error);
+    std::vector<std::int32_t> prompt(length);
+    for (std::uint32_t t = 0; t < length; ++t)
+      prompt[t] =
+          static_cast<std::int32_t>((t * 2246822519U + 29U) % (vocab - 2));
+    std::vector<float> logits(vocab);
+    if (!exec.Forward(*session, prompt, 1, logits.data(),
+                      Executor::ForwardMode::kPrefill, &error))
+      Throw("wide16 prefill", error);
+    return session;
+  };
+  const auto continue_from = [&](Session& session, std::int32_t token) {
+    std::vector<float> out;
+    std::vector<float> logits(vocab);
+    for (int step = 0; step < 3; ++step) {
+      if (!exec.Forward(session, std::span<const std::int32_t>(&token, 1), 1,
+                        logits.data(), Executor::ForwardMode::kDecode, &error))
+        Throw("wide16 continuation", error);
+      out.insert(out.end(), logits.begin(), logits.end());
+      token = Argmax(logits);
+    }
+    return out;
+  };
+  for (const std::uint32_t prompt : {300U, 2036U, 2045U}) {
+    for (std::uint32_t n = 9; n <= Executor::kWide16Rows; ++n) {
+      std::vector<std::int32_t> chain(n);
+      for (std::uint32_t t = 0; t < n; ++t)
+        chain[t] =
+            static_cast<std::int32_t>((t * 40503U + prompt) % (vocab - 2));
+      for (const std::uint32_t keep : {n, 1U, 7U, 8U, 9U, n - 1}) {
+        if (keep == 0 || keep > n)
+          continue;
+        auto one = prefill(prompt);
+        std::vector<float> one_rows(std::size_t{n} * vocab);
+        if (!exec.Forward(*one, chain, n, one_rows.data(),
+                          Executor::ForwardMode::kVerify, &error))
+          Throw("wide16 verification", error);
+        if (keep < n && !exec.Rollback(*one, keep, &error))
+          Throw("wide16 rollback", error);
+        auto wide = prefill(prompt);
+        std::vector<float> wide_rows(std::size_t{n} * vocab);
+        if (!exec.ForwardWide(*wide, chain, &error) ||
+            !exec.SelectBatchLogits(0, n, wide_rows.data(), &error))
+          Throw("wide verification", error);
+        if (keep < n && !exec.Rollback(*wide, keep, &error))
+          Throw("wide rollback", error);
+        auto reference = prefill(prompt);
+        std::vector<float> rows;
+        for (std::uint32_t first = 0; first < keep; first += 8) {
+          const auto count = std::min(8U, n - first);
+          std::vector<float> logits(std::size_t{count} * vocab);
+          if (!exec.Forward(
+                  *reference,
+                  std::span<const std::int32_t>(chain).subspan(first, count),
+                  count, logits.data(), Executor::ForwardMode::kVerify,
+                  &error) ||
+              !exec.Rollback(*reference, std::min(count, keep - first), &error))
+            Throw("reference verification", error);
+          rows.insert(rows.end(), logits.begin(), logits.end());
+        }
+        const bool same_rows =
+            std::memcmp(
+                rows.data(), one_rows.data(),
+                std::min(rows.size(), one_rows.size()) * sizeof(float)) == 0;
+        const bool same_wide =
+            std::memcmp(wide_rows.data(), one_rows.data(),
+                        one_rows.size() * sizeof(float)) == 0;
+        const auto next = Argmax(std::span<const float>(one_rows).subspan(
+            std::size_t{keep - 1} * vocab, vocab));
+        const auto continued = continue_from(*one, next);
+        const bool same_state =
+            one->position() == reference->position() &&
+            continued == continue_from(*reference, next) &&
+            one->position() == wide->position() &&
+            continued == continue_from(*wide, next);
+        std::cout << "wide16 prompt=" << prompt << " rows=" << n
+                  << " keep=" << keep << ": logits vs 8-row passes "
+                  << (same_rows ? "exact" : "DIFFER") << ", vs ForwardWide "
+                  << (same_wide ? "exact" : "DIFFER") << ", continuation "
+                  << (same_state ? "exact" : "DIFFERS") << '\n';
+        failures += !same_rows + !same_wide + !same_state;
+      }
+    }
+  }
+  return failures == 0 ? 0 : 1;
+}
+
+/// GUFO_DISABLE_WIDE16=1: Forward keeps today's limit of eight verification
+/// rows and refuses a ninth, so every longer chain verifies through
+/// ForwardWide exactly as before.
+int Wide16OffChecks(const Executor& exec) {
+  if (exec.max_verify_rows() != exec.max_speculative())
+    throw std::runtime_error("GUFO_DISABLE_WIDE16 left a wider Forward");
+  std::string error;
+  auto session =
+      exec.CreateSession(gufo::core::SessionMode::kSpeculative, 2304, &error);
+  if (!session)
+    Throw("wide16-off session", error);
+  const std::array<std::int32_t, 4> prompt{3, 7, 11, 19};
+  if (!exec.Forward(*session, prompt, 0, nullptr,
+                    Executor::ForwardMode::kPrefill, &error))
+    Throw("wide16-off prefill", error);
+  std::vector<std::int32_t> chain(9, 5);
+  std::vector<float> logits(std::size_t{9} * exec.config().vocab_size);
+  if (exec.Forward(*session, chain, 9, logits.data(),
+                   Executor::ForwardMode::kVerify, &error))
+    throw std::runtime_error("GUFO_DISABLE_WIDE16 accepted a 9-row Forward");
+  std::cout << "GUFO_DISABLE_WIDE16=1: Forward verifies at most "
+            << exec.max_verify_rows() << " rows\n";
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -710,6 +909,13 @@ int main(int argc, char** argv) {
     if (WideChecks(*exec) != 0)
       return 1;
     std::cout << "wide verification matches eight-row passes\n";
+    const char* off = std::getenv("GUFO_DISABLE_WIDE16");
+    if (off != nullptr && std::string_view(off) == "1")
+      return Wide16OffChecks(*exec);
+    if (Wide16Checks(*exec) != 0)
+      return 1;
+    std::cout << "16-row Forward verification matches eight-row passes and "
+                 "ForwardWide\n";
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
