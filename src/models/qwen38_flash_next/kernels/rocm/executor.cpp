@@ -2023,11 +2023,7 @@ bool Executor::ResolveDeferredHeadRows(std::uint32_t from, std::uint32_t rows,
     return true;
   const std::uint32_t vocab = config().vocab_size;
   // This session's chain starts where SelectBatchLogits put it.
-  const std::uint32_t first =
-      selected_logits_ != nullptr && batch_logits_ != nullptr
-          ? static_cast<std::uint32_t>((selected_logits_ - batch_logits_) /
-                                       vocab)
-          : 0;
+  const std::uint32_t first = head_first_row_;
   if (first + rows > head_last_rows_) {
     AssignError(error_msg, "deferred head rows outside the last head call");
     return false;
@@ -2099,11 +2095,7 @@ void Executor::RecordHeadChain(std::uint32_t rows, std::uint32_t keep) const {
     return;
   // A batched decode's head call carried every session's rows; this session's
   // chain starts where SelectBatchLogits put it.
-  const std::uint32_t first =
-      selected_logits_ != nullptr && batch_logits_ != nullptr
-          ? static_cast<std::uint32_t>((selected_logits_ - batch_logits_) /
-                                       config().vocab_size)
-          : 0;
+  const std::uint32_t first = head_first_row_;
   if (first + rows > kHeadTrimMaxRows)
     return;
   HeadRecordChain(head_flags2_ != nullptr ? head_flags2_ : head_flags_,
@@ -4727,6 +4719,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       head_mode > kHeadChainLazy)
     head_mode = kHeadChainInline;
   head_lazy_ = head_mode == kHeadChainLazy;
+  head_first_row_ = 0;
   PrefillPhase phase(mode == ForwardMode::kPrefill);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
@@ -5106,6 +5099,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   const auto deferred = res_deferred_;
   const auto shexp_half = shexp_half_ready_;
   const auto selected = selected_logits_;
+  const auto head_first_row = head_first_row_;
   const auto wide_rows = wide_rows_;
   const auto prefetch_next = prefetch_next_;
   // A decode's Forward clears both on return.
@@ -5199,6 +5193,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   res_deferred_ = deferred;
   shexp_half_ready_ = shexp_half;
   selected_logits_ = selected;
+  head_first_row_ = head_first_row;
   wide_rows_ = wide_rows;
   prefetch_next_ = prefetch_next;
   routed_max_rows_ = routed_max_rows;
