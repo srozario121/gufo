@@ -580,8 +580,7 @@ public:
   /// nine rows or more pass their own.
   [[nodiscard]] bool ForwardWide(
       Session& session, std::span<const std::int32_t> tokens,
-      std::string* error_msg,
-      std::uint32_t head_mode = kHeadChainInline) const;
+      std::string* error_msg, std::uint32_t head_mode = kHeadChainInline) const;
   /// Moves kept trunk hidden row `row` to row 0 (the draft block caught up
   /// to it, so the rows before it are no longer needed).
   [[nodiscard]] bool KeepHiddenRow(Session& session, std::uint32_t row,
@@ -1036,8 +1035,8 @@ private:
   /// recurrent and attention cores per segment.
   bool WideVerifyPle(const DeviceLayer& l, Session& session,
                      bool embeddings_ready, std::string* error_msg) const;
-  bool WideVerifyMixer(const DeviceLayer& l, std::uint32_t il,
-                       Session& session, std::string* error_msg) const;
+  bool WideVerifyMixer(const DeviceLayer& l, std::uint32_t il, Session& session,
+                       std::string* error_msg) const;
   /// Enqueues one trunk batch (control and token upload through logits).
   bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,
                    bool download_logits, bool speculative, bool sparse,

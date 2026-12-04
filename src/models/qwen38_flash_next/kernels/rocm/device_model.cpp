@@ -651,8 +651,7 @@ bool DeviceModel::SetHeadTrim(std::span<const std::int32_t> ids,
       *error_msg = message;
     return false;
   };
-  if (output_.empty() || output_.rows == 0 ||
-      output_.format_state != nullptr ||
+  if (output_.empty() || output_.rows == 0 || output_.format_state != nullptr ||
       output_.type != core::GgmlType::kQ8_0 ||
       output_bytes_ % output_.rows != 0)
     return fail("the trimmed head needs a row-addressable Q8_0 output head");

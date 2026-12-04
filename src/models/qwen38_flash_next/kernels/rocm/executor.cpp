@@ -4572,9 +4572,8 @@ bool Executor::DefaultMtpHead(const DeviceMixer& head, const float* res,
                                                : model_->output().rows;
   const float* logits = trim != nullptr ? head_compact_ : s_.logits;
   if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg) ||
-      !(draft != nullptr
-            ? DraftLogits(*draft, s_.mixed, s_.logits, token && !candidates,
-                          error_msg)
+      !(draft != nullptr ? DraftLogits(*draft, s_.mixed, s_.logits,
+                                       token && !candidates, error_msg)
         : trim != nullptr
             ? Dense(trim->head, s_.mixed, head_compact_, 1, error_msg)
             : HeadProject(s_.mixed, s_.logits, 1, false, false, error_msg))) {
@@ -4764,8 +4763,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // decode arithmetic over every row, with attention, GatedDeltaNet and PLE
   // in eight-row segments, as ForwardWide verifies such a chain.
   const bool wide16 = speculative && n > kVecBatch &&
-                    n > options_.max_speculative && n <= verify_rows_ &&
-                    session.mtp_enabled_ && n <= max_copy_rows();
+                      n > options_.max_speculative && n <= verify_rows_ &&
+                      session.mtp_enabled_ && n <= max_copy_rows();
   for (std::size_t i = 0; i < checkpoints.size(); ++i) {
     const auto* checkpoint = checkpoints[i];
     if (checkpoints.size() > kMaxPassCheckpoints || checkpoint == nullptr ||
@@ -5056,17 +5055,16 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   }
   // A wide verification's logits stay on the device (s_.logits); the pinned
   // staging buffer holds max_logit_rows rows, so they download in pieces.
-  for (std::uint32_t first = 0; logits != nullptr &&
-                                n_logits > options_.max_logit_rows &&
-                                first < n_logits;
+  for (std::uint32_t first = 0;
+       logits != nullptr && n_logits > options_.max_logit_rows &&
+       first < n_logits;
        first += options_.max_logit_rows) {
     const std::size_t count =
         std::size_t{std::min(options_.max_logit_rows, n_logits - first)} *
         c.vocab_size;
-    if (!Check(hipMemcpyAsync(logits_host_,
-                              s_.logits + std::size_t{first} * c.vocab_size,
-                              count * sizeof(float), hipMemcpyDeviceToHost,
-                              stream_),
+    if (!Check(hipMemcpyAsync(
+                   logits_host_, s_.logits + std::size_t{first} * c.vocab_size,
+                   count * sizeof(float), hipMemcpyDeviceToHost, stream_),
                "wide verification logits", error_msg) ||
         !Check(hipStreamSynchronize(stream_), "wide verification logits",
                error_msg))
@@ -5320,10 +5318,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
     // A wide verification's later segment reads its own position.
     for (std::uint32_t s = 1; s < verify_segment_count_; ++s) {
-      if (!Check(hipMemcpyAsync(verify_segments_[s].control,
-                                verify_controls_host_ + s,
-                                sizeof(Session::Control), hipMemcpyHostToDevice,
-                                stream_),
+      if (!Check(hipMemcpyAsync(
+                     verify_segments_[s].control, verify_controls_host_ + s,
+                     sizeof(Session::Control), hipMemcpyHostToDevice, stream_),
                  "segment control upload", error_msg))
         return false;
     }
@@ -5347,10 +5344,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const DeviceLayer& l = *view;
     const bool segmented = verify_segment_count_ > 1;
     if (c.IsPleLayer(il) &&
-        !(segmented
-              ? WideVerifyPle(l, session, embeddings_ready, error_msg)
-              : Ple(l, session, n, s_.res, speculative, error_msg,
-                    embeddings_ready, checkpoints))) {
+        !(segmented ? WideVerifyPle(l, session, embeddings_ready, error_msg)
+                    : Ple(l, session, n, s_.res, speculative, error_msg,
+                          embeddings_ready, checkpoints))) {
       return false;
     }
     // Both stacked SSM projections consume the same F16 input. Avoid writing
@@ -5697,10 +5693,10 @@ bool Executor::WideVerifyPle(const DeviceLayer& l, Session& session,
       continue;
     }
     auto& wide = wide_segments_[s - 1];
-    if (!Check(hipMemcpyAsync(wide.ple_start, session.ple_history_,
-                              std::size_t{c.PleConvHistory()} * c.HcDim() *
-                                  sizeof(float),
-                              hipMemcpyDeviceToDevice, stream_),
+    if (!Check(hipMemcpyAsync(
+                   wide.ple_start, session.ple_history_,
+                   std::size_t{c.PleConvHistory()} * c.HcDim() * sizeof(float),
+                   hipMemcpyDeviceToDevice, stream_),
                "segment PLE start", error_msg))
       return false;
     std::swap(session.ple_snapshots_, wide.ple);
@@ -5719,8 +5715,7 @@ bool Executor::WideVerifyPle(const DeviceLayer& l, Session& session,
 }
 
 bool Executor::WideVerifyMixer(const DeviceLayer& l, std::uint32_t il,
-                               Session& session,
-                               std::string* error_msg) const {
+                               Session& session, std::string* error_msg) const {
   // The projections read their weights once for every row (the vector
   // routes at the pass width); each segment then runs an ordinary
   // verification's GatedDeltaNet or attention core, as ForwardWide's do.
@@ -5731,9 +5726,8 @@ bool Executor::WideVerifyMixer(const DeviceLayer& l, std::uint32_t il,
     Scratch scratch;
     ~RestoreScratch() { executor->UseScratch(scratch); }
   } restore{this, base};
-  const std::uint32_t n =
-      verify_segments_[verify_segment_count_ - 1].first +
-      verify_segments_[verify_segment_count_ - 1].count;
+  const std::uint32_t n = verify_segments_[verify_segment_count_ - 1].first +
+                          verify_segments_[verify_segment_count_ - 1].count;
   if (l.linear) {
     // Dense quantizes a Q8_0 projection's input as the vector route needs
     // it, and hands a weight with format_state to its stage.
@@ -5762,10 +5756,10 @@ bool Executor::WideVerifyMixer(const DeviceLayer& l, std::uint32_t il,
         if (!Check(hipMemcpyAsync(wide.conv_start[il], state.conv_state,
                                   conv_bytes, hipMemcpyDeviceToDevice, stream_),
                    "segment conv start", error_msg) ||
-            !Check(hipMemcpyAsync(wide.state_start[il], state.state,
-                                  state_bytes, hipMemcpyDeviceToDevice,
-                                  stream_),
-                   "segment state start", error_msg))
+            !Check(
+                hipMemcpyAsync(wide.state_start[il], state.state, state_bytes,
+                               hipMemcpyDeviceToDevice, stream_),
+                "segment state start", error_msg))
           return false;
         state.conv_snapshots = wide.conv[il];
         state.state_snapshots = wide.state[il];
@@ -5793,10 +5787,10 @@ bool Executor::WideVerifyMixer(const DeviceLayer& l, std::uint32_t il,
       view.qg = base.qg + std::size_t{seg.first} * 2 * c.AttentionQDim();
     }
     UseScratch(view);
-    if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out,
-                   seg.count, &seg.control->position, &seg.control->blocks,
-                   seg.start, seg.pool, session.max_context_, seg.sparse,
-                   error_msg, false, true, false))
+    if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, seg.count,
+                   &seg.control->position, &seg.control->blocks, seg.start,
+                   seg.pool, session.max_context_, seg.sparse, error_msg, false,
+                   true, false))
       return false;
   }
   UseScratch(base);
