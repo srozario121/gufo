@@ -1388,10 +1388,15 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // to its limit and verifies the chain wide (ForwardWide, segments of eight
   // rows with the decode arithmetic), up to max_copy_rows(). Batched cycles
   // (a deferred head) and copies keep the verifier width. At a limit of seven
-  // or less mtp_cap is cap.
+  // or less mtp_cap is cap. A seeded sampled request replays the same chains
+  // alone and in a batch (as its cost model keeps the configured count), so
+  // it drafts past seven only when no peer can ever batch with it.
+  const bool replayed = sampler.config().uses_random_sampling() &&
+                        sampler.config().seed >= 0 &&
+                        model_->DecodeConcurrency() > 1;
   const std::size_t mtp_cap = MtpChainRows(
       cap, std::min(max_tokens, room), model_->options_.max_draft_tokens,
-      exec.max_copy_rows(), MtpEnabled() && !defer_head);
+      exec.max_copy_rows(), MtpEnabled() && !defer_head && !replayed);
   if (exec.DynamicYarn() &&
       !exec.SetYarnFactor(*session_,
                           exec.YarnLevelFor(tokens_.size() + mtp_cap + 1),
