@@ -1388,6 +1388,9 @@ struct Session::PendingDecode {
   std::array<float, Dflash2::kMaxDraft> d2_top{};
   /// The session's first row in a batched pass (DecodeBatchImpl).
   std::uint32_t batch_offset{0};
+  /// An MTP chain that may verify more than max_speculative() rows
+  /// (PrepareDecode); never set at a limit of seven or less.
+  bool mtp_wide{false};
 };
 
 bool Session::GateStops(const PendingDecode& pending) {
@@ -1932,6 +1935,9 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   }
   pending->draft = draft_token_;
   pending->draft_confidence = draft_confidence_;
+  // An MTP chain past the verifier width verifies wide with its own head mode
+  // (DecodeStep). Copy-only cycles returned above.
+  pending->mtp_wide = pending->width > exec.max_speculative();
   if (!defer_head) {
     while (pending->chain.size() < pending->width) {
       AppendDraft(*pending);
@@ -2281,7 +2287,9 @@ bool Session::DecodeStep(std::size_t max_tokens,
     if (!pending.gpu_verification)
       verify_logits_.resize(std::max(
           verify_logits_.size(), pending.chain.size() * model_->VocabSize()));
-    if (!exec.ForwardWide(*session_, pending.chain, error_msg) ||
+    if (!exec.ForwardWide(
+            *session_, pending.chain, error_msg,
+            pending.mtp_wide ? pending.head_mode : rocm::kHeadChainInline) ||
         !exec.SelectBatchLogits(
             0, static_cast<std::uint32_t>(pending.chain.size()),
             pending.gpu_verification ? nullptr : verify_logits_.data(),
