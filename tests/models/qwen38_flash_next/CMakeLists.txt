@@ -72,6 +72,13 @@ if (ENGINE_ENABLE_HIP)
     COMMAND qwen38_flash_next_wide_verification_test --invalid-router-only)
   set_tests_properties(qwen38_flash_next.invalid_expert_routing PROPERTIES
     LABELS "qwen38_flash_next;hip;gpu;gfx1151")
+  # GUFO_DISABLE_WIDE16=1 (item 94): Forward keeps eight verification rows and
+  # every longer chain keeps ForwardWide; the wide checks still pass.
+  add_test(NAME qwen38_flash_next.wide_verification_wide16_off
+    COMMAND qwen38_flash_next_wide_verification_test)
+  set_tests_properties(qwen38_flash_next.wide_verification_wide16_off
+    PROPERTIES LABELS "qwen38_flash_next;hip;gpu;gfx1151"
+    ENVIRONMENT "GUFO_DISABLE_WIDE16=1")
   # The rope phase and RMS checks compare against the scalar CPU oracle.
   target_link_libraries(qwen38_flash_next_attention_ops_test PRIVATE
     gufo_qwen38_flash_next_reference)
