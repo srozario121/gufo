@@ -12,6 +12,7 @@
 // that shows what took effect.
 //
 // Usage: decode_switch_session_test --model FIRST.gguf --mtp-model MTP.gguf
+//          [--vocab-trim-set IDS]
 // Without flags it reads QWEN38_FLASH_NEXT_MODEL (the first GGUF shard) and
 // QWEN38_FLASH_NEXT_MTP_MODEL (the MTP head), as CTest runs it; without the
 // model paths it is skipped (exit 77).
@@ -50,7 +51,7 @@ constexpr std::size_t kTokens = 256;
 constexpr std::array<std::uint32_t, 2> kLimits{7, 14};
 
 struct Args {
-  std::string model, mtp;
+  std::string model, mtp, trim;
 };
 
 qfn::ModelOptions Options(const Args& args, std::uint32_t limit) {
@@ -58,6 +59,12 @@ qfn::ModelOptions Options(const Args& args, std::uint32_t limit) {
                             .mtp_model_path = args.mtp,
                             .max_draft_tokens = limit,
                             .decode_concurrency = 1};
+  if (!args.trim.empty()) {
+    options.head_trim_set_path = args.trim;
+    options.head_trim_threshold = 0.25F;
+    options.head_trim_discard_aware = true;
+    options.head_trim_skip_scored = true;
+  }
   return options;
 }
 
@@ -171,6 +178,8 @@ int main(int argc, char** argv) {
       args.model = argv[i + 1];
     else if (flag == "--mtp-model")
       args.mtp = argv[i + 1];
+    else if (flag == "--vocab-trim-set")
+      args.trim = argv[i + 1];
     else
       args.model.clear();
   }
@@ -182,7 +191,7 @@ int main(int argc, char** argv) {
   }
   if (args.model.empty() || args.mtp.empty() || argc % 2 == 0) {
     std::cerr << "Usage: decode_switch_session_test --model FIRST.gguf "
-                 "--mtp-model MTP.gguf (or set "
+                 "--mtp-model MTP.gguf [--vocab-trim-set IDS] (or set "
                  "QWEN38_FLASH_NEXT_MODEL and QWEN38_FLASH_NEXT_MTP_MODEL)\n";
     return 77;
   }
