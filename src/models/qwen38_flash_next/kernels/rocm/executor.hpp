@@ -1019,6 +1019,11 @@ private:
     bool sparse{false};
     std::uint32_t complete{0};
     Session::Control* control{nullptr};
+    /// The attention pooling grid: the backlog eagerly, or the segment's
+    /// graph bound when the pass replays (the kernels read the real count
+    /// from the control).
+    std::uint32_t pool{0};
+    std::uint32_t graph_pool{0};
   };
   /// The segments of the Forward pass being queued, or none (count 0) for a
   /// pass of at most eight rows.
