@@ -952,6 +952,7 @@ bool Executor::ForwardWide(Session& session,
 bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                 std::string* error) const {
   selected_logits_ = nullptr;
+  head_first_row_ = 0;
   wide_rows_ = 0;
   head_lazy_ = false;
   DropReadyQ8();
@@ -1518,6 +1519,7 @@ bool Executor::SelectBatchLogits(std::uint32_t offset, std::uint32_t rows,
   }
   const std::size_t vocab = config().vocab_size;
   selected_logits_ = batch_logits_ + static_cast<std::size_t>(offset) * vocab;
+  head_first_row_ = offset;
   // The pinned staging buffer holds max_logit_rows rows; a wide
   // verification's rows download through it in pieces.
   // The rows whose full-head read was deferred (lazy chains) come with them.
