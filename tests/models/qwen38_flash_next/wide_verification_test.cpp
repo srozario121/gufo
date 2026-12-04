@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/models/qwen38_flash_next/head_trim.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
@@ -850,12 +851,86 @@ int Wide16OffChecks(const Executor& exec) {
   return 0;
 }
 
+/// A batched decode allocates the batch logits and keeps them. A later 9..16
+/// row Forward verification on the lazy head (kHeadChainLazy, a sampled chain
+/// verified on the host) must still resolve its deferred rows from row 0 of
+/// its own head call, to the bits of an eager head (item 94.22: the session's
+/// row was taken as the distance between the selected logits and the batch
+/// logits, which a Forward verification keeps in its own scratch).
+int LazyHeadAfterBatchChecks(const Executor& exec) {
+  const auto vocab = exec.config().vocab_size;
+  if (exec.max_verify_rows() != Executor::kWide16Rows)
+    throw std::runtime_error("fixture executor does not verify 16 rows");
+  std::string error;
+  const auto prefill = [&](std::uint32_t salt) {
+    auto session =
+        exec.CreateSession(gufo::core::SessionMode::kSpeculative, 128, &error);
+    if (!session)
+      Throw("lazy head session", error);
+    std::vector<std::int32_t> prompt(48);
+    for (std::uint32_t t = 0; t < prompt.size(); ++t)
+      prompt[t] = static_cast<std::int32_t>((t * 2246822519U + salt) %
+                                            (vocab - 2));
+    if (!exec.Forward(*session, prompt, 0, nullptr,
+                      Executor::ForwardMode::kPrefill, &error))
+      Throw("lazy head prefill", error);
+    return session;
+  };
+  // Two sessions decode one token each in one batch; the engine then selects
+  // each session's row.
+  auto first = prefill(29);
+  auto second = prefill(31);
+  const std::array<std::int32_t, 1> first_token{5};
+  const std::array<std::int32_t, 1> second_token{9};
+  const std::array<Executor::BatchItem, 2> items{{
+      {first.get(), first_token, false},
+      {second.get(), second_token, false},
+  }};
+  std::vector<float> row(vocab);
+  if (!exec.ForwardBatch(items, &error) ||
+      !exec.SelectBatchLogits(1, 1, row.data(), &error))
+    Throw("batched decode", error);
+  // The same 12-row chain on the eager head, then on the lazy head.
+  constexpr std::uint32_t kRows = 12;
+  std::vector<std::int32_t> chain(kRows);
+  for (std::uint32_t t = 0; t < kRows; ++t)
+    chain[t] = static_cast<std::int32_t>((t * 40503U + 7U) % (vocab - 2));
+  auto eager = prefill(37);
+  auto lazy = prefill(37);
+  std::vector<float> eager_rows(std::size_t{kRows} * vocab);
+  std::vector<float> lazy_rows(eager_rows.size());
+  if (!exec.Forward(*eager, chain, kRows, eager_rows.data(),
+                    Executor::ForwardMode::kVerify, &error))
+    Throw("eager head verification", error);
+  if (!exec.Forward(*lazy, chain, kRows, lazy_rows.data(),
+                    Executor::ForwardMode::kVerify, &error, {}, {},
+                    rocm::kHeadChainLazy))
+    Throw("lazy head verification", error);
+  // A threshold of 1 flags every row, so the lazy head deferred them all and
+  // they still hold the compact set's values.
+  const bool deferred =
+      std::memcmp(eager_rows.data(), lazy_rows.data(),
+                  lazy_rows.size() * sizeof(float)) != 0;
+  if (!exec.ResolveDeferredHeadRows(0, kRows, lazy_rows.data(), &error)) {
+    std::cout << "lazy head after a batched decode: " << error << '\n';
+    return 1;
+  }
+  const bool same = std::memcmp(eager_rows.data(), lazy_rows.data(),
+                                lazy_rows.size() * sizeof(float)) == 0;
+  std::cout << "lazy head after a batched decode: rows "
+            << (deferred ? "deferred" : "NOT DEFERRED") << ", resolved rows "
+            << (same ? "exact" : "DIFFER") << '\n';
+  return deferred && same ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const bool graph_only =
       argc == 2 && std::string_view(argv[1]) == "--decode-graph-only";
-  if (argc != 1 && !graph_only)
+  const bool lazy_head =
+      argc == 2 && std::string_view(argv[1]) == "--lazy-head-only";
+  if (argc != 1 && !graph_only && !lazy_head)
     return 2;
   try {
     auto config = SyntheticConfig();
@@ -868,6 +943,22 @@ int main(int argc, char** argv) {
     std::string error;
     if (!graph_only && !model->SetDraftVocab(2048, {8000, 8001}, &error))
       Throw("draft vocabulary", error);
+    if (lazy_head) {
+      // Every fourth token scored, and a threshold of 1: every row is flagged
+      // for the full head, which the lazy chain defers.
+      std::vector<std::int32_t> set;
+      for (std::int32_t t = 0; t < static_cast<std::int32_t>(config.vocab_size);
+           t += 4)
+        set.push_back(t);
+      const std::array<std::int32_t, 3> special{8000, 8001, 8191};
+      const auto plan = qfn::PlanHeadTrim(config.vocab_size, set, special);
+      if (!model->SetHeadTrim(plan.ids, plan.inverse, plan.padded_rows, 1.0F,
+                              &error))
+        Throw("trimmed head", error);
+      model->SetHeadTrimDiscardAware(true);
+      if (model->head_trim() == nullptr || !model->head_trim()->discard_aware)
+        throw std::runtime_error("the trimmed head is not discard-aware");
+    }
     // The n-gram rows come from a BF16 table file, as from the artifact.
     TemporaryDirectory temp("qfn-wide-verification");
     const auto path = temp.path() / "ngram.bin";
@@ -896,7 +987,9 @@ int main(int argc, char** argv) {
     // A whole 2,030-token prompt in one pass needs the wide scratch. The
     // focused graph regression needs only short prompts around a small budget.
     auto exec = Executor::Create(*model, ngram.get(),
-                                 {.max_batch = graph_only ? 128U : 2048U,
+                                 {.max_batch = graph_only || lazy_head
+                                                   ? 128U
+                                                   : 2048U,
                                   .max_logit_rows = 8,
                                   .max_speculative = 8},
                                  &error);
@@ -907,6 +1000,8 @@ int main(int argc, char** argv) {
       DecodeGraphChecks(*exec);
       return 0;
     }
+    if (lazy_head)
+      return LazyHeadAfterBatchChecks(*exec);
     if (WideChecks(*exec) != 0)
       return 1;
     std::cout << "wide verification matches eight-row passes\n";

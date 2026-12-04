@@ -67,6 +67,12 @@ if (ENGINE_ENABLE_HIP)
     COMMAND qwen38_flash_next_wide_verification_test --decode-graph-only)
   set_tests_properties(qwen38_flash_next.decode_graph PROPERTIES
     LABELS "qwen38_flash_next;hip;gpu;gfx1151")
+  # A 9-16-row verification on the lazy trimmed head after a batched decode
+  # resolves its deferred rows exactly (item 94.22).
+  add_test(NAME qwen38_flash_next.lazy_head_after_batch
+    COMMAND qwen38_flash_next_wide_verification_test --lazy-head-only)
+  set_tests_properties(qwen38_flash_next.lazy_head_after_batch PROPERTIES
+    LABELS "qwen38_flash_next;hip;gpu;gfx1151")
   # GUFO_DISABLE_WIDE16=1 (item 94): Forward keeps eight verification rows and
   # every longer chain keeps ForwardWide; the wide checks still pass.
   add_test(NAME qwen38_flash_next.wide_verification_wide16_off
