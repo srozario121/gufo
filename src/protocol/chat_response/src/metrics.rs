@@ -46,6 +46,9 @@ pub struct Metrics {
     pub execution_plan: String,
     pub component_cache_json: String,
     pub timings_json: String,
+    /// Model-specific runner counters (a JSON object), merged into the usage
+    /// `gufo` object after `draft_rounds`; empty for none.
+    pub runner_counters_json: String,
 }
 
 impl Metrics {
@@ -107,6 +110,11 @@ pub fn usage_json(m: &Metrics) -> Value {
     push_member(&mut metrics, "cache_disk_enqueue_ms", num_f64(m.cache_disk_enqueue_ms));
     push_member(&mut metrics, "cache_disk_hit", Value::Bool(m.cache_disk_hit));
     push_member(&mut metrics, "draft_rounds", num_usize(m.draft_rounds));
+    if let Some(Value::Object(counters)) = parse_json(&m.runner_counters_json) {
+        for (name, value) in counters {
+            push_member(&mut metrics, &name, value);
+        }
+    }
     push_member(&mut metrics, "prefill_tokens", num_usize(m.prefill_tokens));
     push_member(&mut metrics, "prefill_chunks", num_usize(m.prefill_chunks));
     push_member(

@@ -111,6 +111,7 @@ pub struct GufoChatMetrics {
     pub execution_plan: GufoChatBytes,
     pub component_cache_json: GufoChatBytes,
     pub timings_json: GufoChatBytes,
+    pub runner_counters_json: GufoChatBytes,
 }
 
 #[repr(C)]
@@ -191,6 +192,8 @@ unsafe fn read_metrics(raw: *const GufoChatMetrics) -> Option<Metrics> {
     let component_cache_json = unsafe { m.component_cache_json.str_lossy() }?.into_owned();
     // SAFETY: caller guarantees readable byte slices.
     let timings_json = unsafe { m.timings_json.str_lossy() }?.into_owned();
+    // SAFETY: caller guarantees readable byte slices.
+    let runner_counters_json = unsafe { m.runner_counters_json.str_lossy() }?.into_owned();
     Some(Metrics {
         prompt_tokens: m.prompt_tokens,
         completion_tokens: m.completion_tokens,
@@ -232,6 +235,7 @@ unsafe fn read_metrics(raw: *const GufoChatMetrics) -> Option<Metrics> {
         execution_plan,
         component_cache_json,
         timings_json,
+        runner_counters_json,
     })
 }
 
