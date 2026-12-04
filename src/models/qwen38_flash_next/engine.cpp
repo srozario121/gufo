@@ -1868,12 +1868,11 @@ bool Session::DecodeStep(std::size_t max_tokens,
     if (!pending.gpu_verification)
       verify_logits_.resize(std::max(
           verify_logits_.size(), pending.chain.size() * model_->VocabSize()));
-    if (!exec.Forward(*session_, pending.chain, pending.chain.size(),
-                      pending.gpu_verification ? nullptr
-                                               : verify_logits_.data(),
-                      rocm::Executor::ForwardMode::kVerify, error_msg, {}, {},
-                      pending.mtp_wide ? pending.head_mode
-                                       : rocm::kHeadChainInline))
+    if (!exec.Forward(
+            *session_, pending.chain, pending.chain.size(),
+            pending.gpu_verification ? nullptr : verify_logits_.data(),
+            rocm::Executor::ForwardMode::kVerify, error_msg, {}, {},
+            pending.mtp_wide ? pending.head_mode : rocm::kHeadChainInline))
       return false;
   } else if (pending.chain.size() > exec.max_speculative()) {
     // A wide copy, or an MTP chain past max_verify_rows() (PrepareDecode).
