@@ -234,9 +234,12 @@ std::shared_ptr<Model> Model::Load(
   if (draft_plan) {
     if (!m->LoadDraftPlan(options, error_msg))
       return nullptr;
-  } else if ((m->mtp_weights_ || !options.dflash_model_path.empty()) &&
-             !m->head_trimmed_ &&
+  } else if (((m->mtp_weights_ && !m->head_trimmed_) ||
+              !options.dflash_model_path.empty()) &&
              m->device_->output().rows > speculative::kDraftVocabPrefix) {
+    // Under the trimmed head the MTP draft reads the compact rows instead;
+    // DFlash2 scores its candidates on the full output head (Dflash2::Open),
+    // so its draft-vocabulary tables stay.
     std::vector<std::int32_t> specials;
     for (std::uint32_t id = speculative::kDraftVocabPrefix;
          id < m->device_->output().rows; ++id)
