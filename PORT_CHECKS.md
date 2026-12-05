@@ -1,121 +1,185 @@
-# PORT_CHECKS: item 96 T5, fork patches on v0.39.0 (branch ai-sdlc/v0.39.0-port)
+# PORT_CHECKS: gufo_mtp item 97, the fork's 46 patches on v0.40.0 (branch ai-sdlc/v0.40.0-port)
 
-Nothing below has run. Every command is for later, outside any timed window, on the
-user's go. Working file: drop it before any PR.
+Nothing below has run: the port was written offline with no compiler, CMake,
+Nix, CTest, cargo or GPU, while other sessions held the box. Only
+`tools/ci/generate-infrastructure.py --write` (pure Python, to regenerate
+cmake/Checks.cmake after each manifest conflict) and one `--check` ran.
+Every command is for later, on the user's go ("box quiet: checks now"), one
+gate at a time. Working file: drop it before any PR. It replaces the v0.39
+PORT_CHECKS.md and HARD_PORT_CHECKS.md.
 
-Run from `~/Documents/external/gufo_fork-port039`. Keep CPU work light
-(`nice -n 10 taskset -c 2-5`, `-j2`, memory cap; see memory notes), one gate at a time.
+Run from `~/Documents/external/gufo_fork-port040`. Keep CPU work light and
+pinned (`nice -n 10 taskset -c 2-5`, `--parallel 2`, a MemoryMax cap; see the
+memory notes), and check peers first.
 
-## 0. Stage before any Nix build (flakes see tracked files only)
+## 0. Stage (flakes see tracked files only)
 
 ```sh
 git status --short   # must be clean; every port file is committed
 ```
 
-## 1. Format and generated infrastructure (host, no GPU)
+## 1. Format, generated files, Rust (host, no GPU)
 
 ```sh
 nix shell --inputs-from . nixpkgs#clang-tools -c python3 tools/ci/check-format.py
-# on drift: add --fix, review, commit "style(...): clang-format the v0.39 port", rerun
+# on drift: --fix, review, commit "style(qwen38_flash_next): clang-format the v0.40 port"
 python3 tools/ci/generate-infrastructure.py --check
-# cmake/Checks.cmake was hand-merged (mtp_depth, decode_switches); on drift:
-python3 tools/ci/generate-infrastructure.py --write && git diff cmake/Checks.cmake
+python3 tools/ci/check-source-layout.py
+cargo fmt --check --manifest-path src/cli/dispatch/Cargo.toml
+cargo fmt --check --manifest-path src/protocol/chat_response/Cargo.toml
+cargo test --manifest-path src/cli/dispatch/Cargo.toml        # serve llm draft_tokens field
+cargo test --manifest-path src/protocol/chat_response/Cargo.toml  # runner_counters_json
 ```
 
-## 2. CPU build and tests
+Look for: the ext API check counting `include/gufo/ext/changes/0.3/text-runner-step-counters.md`
+(the PR needs the `ext-api` label); `GufoCliServeLlm` in `src/cli/dispatch/include/gufo/cli.h`
+and `src/cli/dispatch/src/serve/text.rs` in the same field order (`draft_tokens` after
+`prefill_chunk_given`).
+
+## 2. CPU build and tests (incl. the cache replay)
 
 ```sh
-# GUFO_BUILD_TOOLS: cpu-test leaves it off, and the replay (section 3) needs it.
 nix develop -c cmake --preset cpu-test -DGUFO_BUILD_TOOLS=ON
 nix develop -c cmake --build --preset cpu-test --parallel 2 --target \
-  cache_retention_test cache_prefix_index_test component_text_cache_test \
-  text_generation_scheduler_test text_model_runner_test cache_retention_replay \
-  qwen_draft_vocab_test qwen38_flash_next_mtp_depth_test \
-  qwen38_flash_next_decode_switches_test qwen38_flash_next_continuation_layout_test \
-  qwen38_flash_next_continuation_identity_test qwen38_flash_next_runner_options_test
+  gufo cache_retention_test cache_prefix_index_test component_text_cache_test \
+  cache_tiered_test cache_disk_test text_generation_scheduler_test text_model_runner_test \
+  cache_retention_replay openai_chat_test qwen_draft_vocab_test \
+  qwen38_flash_next_mtp_depth_test qwen38_flash_next_decode_switches_test \
+  qwen38_flash_next_head_trim_test qwen38_flash_next_runner_options_test \
+  qwen38_flash_next_mtp_sampling_test qwen38_flash_next_dflash2_policy_test \
+  qwen38_flash_next_prompt_lookup_test qwen38_flash_next_continuation_layout_test \
+  qwen38_flash_next_continuation_identity_test
 nix develop -c ctest --preset cpu-test --output-on-failure -R \
-  '^(cache_retention_test|cache_prefix_index_test|component_text_cache_test|text_generation_scheduler_test|text_model_runner_test|qwen_draft_vocab_test|qwen38_flash_next\.(mtp_depth|decode_switches|continuation_layout|runner_options)|qwen38_flash_next_continuation_identity_test)$'
-# serve CLI (--draft-tokens now honoured for flash-next-q4):
-nix develop -c ctest --preset cpu-test --output-on-failure -R '^(serve_cli_test|gufo_help)$'
+  '^(cache_retention_test|cache_prefix_index_test|component_text_cache_test|cache_tiered_test|cache_disk_test|text_generation_scheduler_test|text_model_runner_test|openai_chat_test|qwen_draft_vocab_test|qwen38_flash_next\.(mtp_depth|decode_switches|head_trim|runner_options|mtp_sampling|dflash2_policy|prompt_lookup|continuation_layout)|qwen38_flash_next_continuation_identity_test|serve_cli_test|cli_parity_test|gufo_help)$'
+nix develop -c cmake --build --preset pr      # hosted contract suite
 ```
 
-What to look for:
-- `cache_retention_test`: the ported `LastCopyOutlivesOtherCoveredRecords`,
-  `RotatingLongPromptsKeepTheirLastCopies`, `OwnGridPointsGoBeforeAnotherLastCopy`,
-  `RotatingLongPromptsKeepTheirLastCopiesInTheServersPool`, plus every upstream case
-  (#1288, #1290, #1479 `supersedes_prefixes`), all unchanged.
-- `component_text_cache_test`: `EditBoundariesSurviveActualBackingPressure` and the new
-  acquire-line assertion (`remapped_bytes=0 checkpoint=0 selection_reason=`).
-- `continuation_identity`/`continuation_layout`: fixtures changed for
-  `kSnapshotPayloadVersion` 21 and `kContinuationMetadataBytes` 224 (depth 14). If the
-  identity fixtures differ, regenerate them the way the test file says, and check the diff
-  is only those two values.
-- `pr` preset (hosted contract suite): `nix develop -c cmake --build --preset pr`.
+Look for:
+- `cli_parity_test`: `serve-llm.help.txt` now carries the fork's `--draft-tokens` help.
+- `cache_tiered_test`: upstream's #1605/#1576/#1593 cases pass beside 94.18/94.19.
+- `continuation_identity`: fixtures carry `kSnapshotPayloadVersion` 21 and
+  `kContinuationMetadataBytes` 224 (depth 14). v0.40 adds the DFlash2 mode tag (2) to the
+  identity but leaves the MTP tag at 1. If a fixture differs, regenerate it as the test
+  says and check that only those values move.
+- `mtp_sampling`: upstream's block verification (exact enumeration), now also the MTP
+  sampled path the lazy head resolves rows inside.
+- `openai_chat_test` (`TestCachedPrefillMetrics`): the `head_trim_*` usage and `/metrics`
+  counters, as in item 96.
 
-## 3. Cache replay (94.18/94.19 on v0.39), CPU
-
-Inputs: `~/.cache/9419-val/traces/{c3,c4,c5,c4a}.txt`; analyzer `~/.cache/9419-val/analyze.py`.
-Arms: candidate = HEAD; 94.18-only = `3fb56a02`; stock = `3fb56a02` with v0.39.0's
-`src/runtime/cache/retention.{cpp,hpp}` checked out (scratch worktree, not committed).
+Cache replay (94.18/94.19 on v0.40; #1605 changes only the disk tier):
 
 ```sh
 B=build/cpu-test/tests/runtime/cache/cache_retention_replay
 for n in c3 c4 c5 c4a; do
-  $B /tmp/port-pool-$n.csv --server-pool < ~/.cache/9419-val/traces/$n.txt > /tmp/port-pool-$n.json
-  p=${n%a}; p=${p#c}; python3 -I ~/.cache/9419-val/analyze.py $p 3 /tmp/port-pool-$n.csv port_pool_$n
+  $B /tmp/p040-pool-$n.csv --server-pool < ~/.cache/9419-val/traces/$n.txt > /tmp/p040-pool-$n.json
+  p=${n%a}; p=${p#c}; python3 -I ~/.cache/9419-val/analyze.py $p 3 /tmp/p040-pool-$n.csv p040_pool_$n
 done
-$B /tmp/port-bare-c4.csv < ~/.cache/9419-val/traces/c4.txt > /tmp/port-bare-c4.json
+$B /tmp/p040-bare-c4.csv < ~/.cache/9419-val/traces/c4.txt > /tmp/p040-bare-c4.json
 ```
 
-Pass, as on v0.34 (94.19 T1): candidate c4 at B KEEPS (0/12 warm below 33,952), c3 keeps,
-c5 and c4a lose; the 94.18-only arm LOSES c4. If the stock arm already KEEPS c4, upstream
-fixed the fault some other way: drop 39c0d455 and bf3a8ee9 and report it. The output now
-also writes `<log>.requests.csv` and `prefill_tokens` (upstream #1479's cost columns).
+Pass as on v0.39: candidate c4 KEEPS (0/12 warm below 33,952), c3 keeps, c5 and c4a lose.
+If a scratch arm with v0.40.0's `src/runtime/cache/retention.{cpp,hpp}` already keeps c4,
+report it (upstream fixed the fault another way). Small files only: /tmp is RAM.
 
-## 4. GPU checks (gpu-test, RelWithDebInfo with assertions)
+## 3. GPU tests (gpu-test, RelWithDebInfo with assertions)
 
 ```sh
 nix develop -c cmake --preset gpu-test
 nix develop -c cmake --build --preset gpu-test --parallel 4 --target \
-  qwen38_flash_next_wide_verification_test qwen38_flash_next_projection_ops_test \
-  qwen38_flash_next_hc_mix_ops_test qwen38_flash_next_routed_wmma_ops_test \
-  qwen38_flash_next_mtp_ops_test qwen38_flash_next_session_test \
+  qwen38_flash_next_head_trim_ops_test qwen38_flash_next_wide_verification_test \
+  qwen38_flash_next_projection_ops_test qwen38_flash_next_hc_mix_ops_test \
+  qwen38_flash_next_routed_wmma_ops_test qwen38_flash_next_mtp_ops_test \
+  qwen38_flash_next_dflash2_ops_test qwen38_flash_next_session_test \
   qwen38_flash_next_snapshot_test qwen38_flash_next_continuation_adapter_test \
   qwen38_flash_next_decode_switch_session_test qwen38_flash_next_depth_session_test
-# kernel/executor tests (no model files):
+# kernel/executor tests, synthetic fixtures (no model files):
 nix develop -c ctest --preset gpu-full --output-on-failure -R \
-  '^qwen38_flash_next\.(wide_verification|decode_graph|projection_ops|hc_mix_ops|routed_wmma_ops|mtp_ops)$'
-# model tests (QWEN38_FLASH_NEXT_MODEL / QWEN38_FLASH_NEXT_MTP_MODEL set; a 77 skip is not a pass):
-nix develop -c ctest --preset gpu-full --output-on-failure -R \
-  '^qwen38_flash_next\.(decode_switch_session|in_pass_checkpoints|layered_prefill|stage_seam)$'
-build/gpu-test/tests/models/qwen38_flash_next/qwen38_flash_next_depth_session_test \
-  --model "$QWEN38_FLASH_NEXT_MODEL" --mtp-model "$QWEN38_FLASH_NEXT_MTP_MODEL" \
-  --record /tmp/port-depth.jsonl   # limit 7 must be exact; 8..14 is the diagnostic
+  '^qwen38_flash_next\.(head_trim_ops|lazy_head_after_batch|wide_verification|wide_verification_wide16_off|decode_graph|invalid_expert_routing|projection_ops|hc_mix_ops|routed_wmma_ops|mtp_ops|dflash2_ops)$'
 ```
 
-What to look for:
-- `wide_verification` and `decode_graph`: `RequireNonBlockingStreams` (stream_, side_stream_,
-  prefetch_stream_) passes; eager and replay results unchanged.
-- `projection_ops`: the new 9..16-row widths on upstream's routes (6144x2560, 640x2560,
-  96x2560 gated, 640x2560 gated) match the one-row kernel bit for bit. A failure means
-  upstream's 9-16-row projections are not exact, which blocks the one-pass wide16 work.
-- `hc_mix_ops`: 9..16 rows of the separate mixer kernels against eight-row + remainder
-  fused launches.
-- `routed_wmma_ops`: Q4_K gated grouping at 9..16 rows.
-- stderr startup lines: `[decode-switches] ...` (wide16 reported but inert on this branch)
-  and `[mtp-depth] max_copy_rows=... draft_limit=...`.
+Look for:
+- `wide_verification`: `RequireNonBlockingStreams` passes (stream_, side_stream_,
+  prefetch_stream_; v0.40's beside_stream_ is non-blocking upstream); every
+  `wide16 prompt=... rows=9..16 keep=...` line reads `exact` three times.
+- `invalid_expert_routing` (#1596 upstream) and `lazy_head_after_batch` (94.22,
+  `rows deferred, resolved rows exact`) both run from the same binary.
+- `dflash2_ops`: upstream's drafter kernels, unchanged by the port.
 
-Not applicable on this branch (patch 4 blocked):
-`qwen38_flash_next.head_trim`, `head_trim_ops`, `lazy_head_after_batch` (94.22, e5e53047),
-`wide_verification_wide16_off`.
-
-## 5. Production build and smoke test (before any gate window)
+Positive control for 94.22 (G4's crash control): `ai-sdlc/v0.40.0-port-nofix` is this
+branch plus one revert of the head_first_row_ fix. Build it in its own scratch worktree
+and build dir; `lazy_head_after_batch` must FAIL there:
 
 ```sh
-nix build                       # stage first (section 0)
-./result/bin/gufo diagnose
-# serve smoke at the served render minus the trim keys, plus --draft-tokens 7 and 14:
-#   check the [mtp-depth] line, and that --draft-tokens 15 is refused at load.
+git worktree add ~/Documents/external/gufo_fork-port040-nofix ai-sdlc/v0.40.0-port-nofix
+cd ~/Documents/external/gufo_fork-port040-nofix
+nix develop -c cmake --preset gpu-test
+nix develop -c cmake --build --preset gpu-test --parallel 4 --target qwen38_flash_next_wide_verification_test
+nix develop -c ctest --preset gpu-full --output-on-failure -R '^qwen38_flash_next\.lazy_head_after_batch$'  # must fail
 ```
 
-Then T6's gate (G1, G2N, G4, G5, GW) runs on the candidate, under a lease, not from here.
+Model tests (QWEN38_FLASH_NEXT_MODEL, QWEN38_FLASH_NEXT_MTP_MODEL and, for DFlash2,
+QWEN38_FLASH_NEXT_DFLASH_MODEL = the 0.36 GB Q4_K_M drafter, sha256 `2f174e59…`, after
+the user approves its download; a 77 skip is not a pass). IDS is the served trim set file:
+
+```sh
+nix develop -c ctest --preset gpu-full --output-on-failure -R \
+  '^qwen38_flash_next\.(decode_switch_session|in_pass_checkpoints|layered_prefill|stage_seam|dflash2_peer_graph_capture)$'
+B=build/gpu-test/tests/models/qwen38_flash_next
+# session_test has no CTest entry: run it whole (block verification, batch, cache, lookup)
+$B/qwen38_flash_next_session_test --model "$QWEN38_FLASH_NEXT_MODEL" --mtp-model "$QWEN38_FLASH_NEXT_MTP_MODEL"
+$B/qwen38_flash_next_decode_switch_session_test --model "$QWEN38_FLASH_NEXT_MODEL" \
+  --mtp-model "$QWEN38_FLASH_NEXT_MTP_MODEL" --vocab-trim-set IDS
+GUFO_DISABLE_WIDE16=1 $B/qwen38_flash_next_decode_switch_session_test \
+  --model "$QWEN38_FLASH_NEXT_MODEL" --mtp-model "$QWEN38_FLASH_NEXT_MTP_MODEL" --vocab-trim-set IDS
+# depth_session: limit 7 must be exact, 8..14 is the MTP diagnostic
+$B/qwen38_flash_next_depth_session_test --model "$QWEN38_FLASH_NEXT_MODEL" \
+  --mtp-model "$QWEN38_FLASH_NEXT_MTP_MODEL" --record /tmp/p040-depth.jsonl
+$B/qwen38_flash_next_depth_session_test --model "$QWEN38_FLASH_NEXT_MODEL" \
+  --mtp-model "$QWEN38_FLASH_NEXT_MTP_MODEL" --vocab-trim-set IDS --record /tmp/p040-depth-trim.jsonl
+# DFlash2 (new): limit 7 exact (greedy, greedy with penalties, seeded replay); 8..14 "refused"
+$B/qwen38_flash_next_depth_session_test --model "$QWEN38_FLASH_NEXT_MODEL" \
+  --dflash-model "$QWEN38_FLASH_NEXT_DFLASH_MODEL" --record /tmp/p040-depth-d2.jsonl
+$B/qwen38_flash_next_depth_session_test --model "$QWEN38_FLASH_NEXT_MODEL" \
+  --dflash-model "$QWEN38_FLASH_NEXT_DFLASH_MODEL" --vocab-trim-set IDS --record /tmp/p040-depth-d2-trim.jsonl
+```
+
+## 4. Production build and serve smoke (before any gate window)
+
+```sh
+nix build && ./result/bin/gufo diagnose
+# M: the served render on the port
+./result/bin/gufo serve --sessions 4 llm --model FN.gguf --context ... --speculative mtp \
+  --mtp-model MTP.gguf --draft-tokens 14 --vocab-trim-set IDS \
+  --vocab-trim-fallback-threshold 0.25 --vocab-trim-discard-aware \
+  --vocab-trim-fallback-skip-scored --cache-ram-bytes 7500000000
+# D: the same, --speculative dflash2 --dflash-model D2.gguf, no --draft-tokens
+```
+
+Check at startup: M logs `event=draft_tokens ... value=14`, `[mtp-depth] ... draft_limit=14`,
+`[head-trim] ...`, `[decode-switches] ... GUFO_DISABLE_WIDE16=0`, and the load line
+`speculative=mtp draft_limit=14`; D logs `speculative=dflash2 draft_limit=7` and
+`[head-trim]` with the trim set. Then one chat completion each (`usage.gufo` carries the
+`head_trim_*` counters), and `GET /metrics`.
+Negatives (each must exit non-zero before serving):
+- `--speculative dflash2 --dflash-model D2.gguf --draft-tokens 8` (refused: above 7);
+- `--speculative mtp --draft-tokens 15` (refused by the engine: above 14);
+- `--vocab-trim-set IDS` without `--speculative` (refused);
+- an unknown flag (clap refuses it).
+
+## 5. Gate notes (T6 shape, under a lease, not from here)
+
+- #1601 with cap 14: a greedy copy now continues past the committed history up to the
+  copy's cap (`lookup_cap`: the verifier width mid-chain, or the wide-copy width
+  `copy_rows_`..`max_copy_rows()` for a copy-first cycle alone). Short cycles therefore
+  reach 9..16-row copies, which on MTP go through the one-pass wide16 Forward
+  (`kHeadChainInline`; `mtp_wide` is false for copies), and longer ones ForwardWide. On
+  DFlash2 every copy past eight rows stays on ForwardWide (its sessions have
+  `mtp_enabled_` false). G1/G2 identity must include `"0, " x 300` and `"1, 2, " x 200`
+  in both M and D; expect far fewer cycles there (upstream: 83 -> 10).
+- Sampled verification is now block verification (Sun et al.) for MTP and DFlash2: the
+  port's sampled outputs and RNG use differ from P's by design; seeded replay identity
+  (alone vs batched, cached vs not) still must hold within the candidate.
+- G4 concurrent sampled tool calls with the nofix control above; G5 all suites incl.
+  `batch` and the cache/disk suites (#1605/#1593/#1576 touched the disk tier).
+- DFlash2 + trim: Dflash2Costs prices verification with the full head, so D's width
+  choice under the trim is conservative; measure, do not assume.
