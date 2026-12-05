@@ -1406,7 +1406,27 @@ struct Session::PendingDecode {
   /// An MTP chain that may verify more than max_speculative() rows
   /// (PrepareDecode); never set at a limit of seven or less.
   bool mtp_wide{false};
+  /// The drafter proposed this cycle (MTP heads or a DFlash2 pass); logging.
+  bool drafted{false};
+  /// A session decoding alone: host wall time of its drafting (PrepareDecode).
+  std::uint64_t draft_ns{0};
 };
+
+namespace {
+
+/// Host wall time from `start` to `end` in nanoseconds; SpeculativeStats only.
+std::uint64_t NsBetween(std::chrono::steady_clock::time_point start,
+                        std::chrono::steady_clock::time_point end) {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(end - start)
+          .count());
+}
+
+std::uint64_t ElapsedNs(std::chrono::steady_clock::time_point start) {
+  return NsBetween(start, std::chrono::steady_clock::now());
+}
+
+}  // namespace
 
 bool Session::GateStops(const PendingDecode& pending) {
   if (!pending.gated)
@@ -1668,6 +1688,7 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
       continue;
     }
     who[n] = i;
+    p.drafted = true;
     rq[n++] = session.D2Request(p, *requests[i].sampler, p.chain.front());
   }
   if (n == 0)
@@ -1918,6 +1939,10 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   if (d2) {
     pending->d2 = true;
     pending->gated = false;
+    // Alone, draft_ns runs from here to the end of D2Append. Rebuild only
+    // enqueues; Propose ends with its own stream sync ("propose sync"), so
+    // the interval holds the drafter pass and everything queued before it.
+    const auto draft_start = std::chrono::steady_clock::now();
     model_->dflash_->Rebuild(exec.stream(), d2_);
     // A restored or reused context without drafter rows restarts it here.
     if (!Dflash2::Ready(d2_, base))
@@ -1931,6 +1956,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     const int w = ChooseDflash2Width(rq.top.data(), rq.n, cal, base,
                                      Dflash2Costs::Draft(1), !sampled);
     D2Append(*pending, rq, w, stop_at_eos);
+    pending->drafted = true;
+    pending->draft_ns = ElapsedNs(draft_start);
     return true;
   }
   if (allow_subset && !SyncDraftVocab(error_msg))
@@ -1948,6 +1975,10 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->sampled_subset_cost =
       sampled && gpu_verification && pending->draft_subset &&
       std::min(max_tokens, room) > 2 * exec.max_speculative();
+  // Alone, draft_ns runs from the proposing catch-up to the end of the chain
+  // loop. Each proposing MtpForward reads its token (or candidates) back, so
+  // the interval ends at the last head's sync.
+  const auto draft_start = std::chrono::steady_clock::now();
   if (!defer_head && !DraftCatchUp(anchor, true, error_msg,
                                    sampled ? &pending->candidates : nullptr,
                                    pending->draft_subset)) {
@@ -1983,6 +2014,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
         return false;
       }
     }
+    pending->drafted = true;
+    pending->draft_ns = ElapsedNs(draft_start);
   }
   return true;
 }
@@ -2296,6 +2329,14 @@ bool Session::DecodeStep(std::size_t max_tokens,
   }
   if (pending.lookup != 0)
     model_->batch_policy_.SkipCycle();
+  // verify_ns runs from here, the launch of the target pass over the chain,
+  // to FinishDecode's return: the pass, the readback that syncs on it
+  // (GreedyMtpPredictions, SampledMtpCandidates or ReadVerificationRows),
+  // acceptance, and Rollback (which syncs unless every row was kept with
+  // device-side verification). Asynchronous work queued earlier or here
+  // (a copy-only cycle's K/V-only catch-up; D2Commit's context write; the
+  // MTP rewind) lands in whichever interval next waits on the stream.
+  const auto verify_start = std::chrono::steady_clock::now();
   float* logits = !pending.speculative       ? logits_.data()
                   : pending.gpu_verification ? nullptr
                                              : verify_logits_.data();
@@ -2336,6 +2377,11 @@ bool Session::DecodeStep(std::size_t max_tokens,
     return false;
   }
   const bool ok = FinishDecode(request, pending, error_msg);
+  if (ok) {
+    stats_.draft_ns += pending.draft_ns;
+    if (pending.speculative)
+      stats_.verify_ns += ElapsedNs(verify_start);
+  }
   valid_ = ok;
   return ok;
 }
@@ -2519,6 +2565,14 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       pending[i] = {};
     }
   }
+  // Batched, the draft interval runs from here to the end of the drafting
+  // loop: the batched catch-up, the DFlash2 pass (its own stream sync) and
+  // the MTP head rounds (each reads its tokens back). The verify interval
+  // runs from there to the end of every session's FinishDecode: the batched
+  // target pass, each session's logits selection, readback, acceptance and
+  // rollback, in turn. Each interval counts in full for every session that
+  // drafted (draft) or verified a chain (verify) in this cycle.
+  const auto draft_start = std::chrono::steady_clock::now();
   std::vector<AdvanceRequest> catchup;
   std::vector<std::uint8_t> propose;
   for (std::size_t i = 0; i < requests.size(); ++i) {
@@ -2526,6 +2580,8 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       catchup.push_back({requests[i].session, pending[i].chain.front()});
       propose.push_back(pending[i].speculative &&
                         pending[i].chain.size() < pending[i].width);
+      if (propose.back())
+        pending[i].drafted = true;
     }
   }
   if (!DraftCatchUpBatch(catchup, error_msg, propose))
@@ -2584,6 +2640,8 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     if (!bodies.empty() && !exec.MtpForwardBatch(bodies, error_msg))
       return false;
   }
+  const auto verify_start = std::chrono::steady_clock::now();
+  const std::uint64_t draft_ns = NsBetween(draft_start, verify_start);
   // In an all-greedy cohort, full copies can widen verification far beyond
   // the neural planner's chosen shape and delay peers producing new text.
   // Keep full width when every active row copies. In a mixed cohort, bound
@@ -2652,6 +2710,17 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     } catch (const std::exception& exception) {
       r.outcome->error = exception.what();
     }
+  }
+  const std::uint64_t verify_ns = ElapsedNs(verify_start);
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    const auto& p = pending[i];
+    if (!requests[i].outcome->completed || p.chain.empty())
+      continue;
+    auto& stats = requests[i].session->stats_;
+    if (p.drafted)
+      stats.draft_ns += draft_ns;
+    if (p.speculative)
+      stats.verify_ns += verify_ns;
   }
   const bool used_lookup =
       std::ranges::any_of(pending, [](const auto& p) { return p.lookup != 0; });

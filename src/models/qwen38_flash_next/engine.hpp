@@ -386,8 +386,21 @@ public:
     HeadCounterStats head_counters{};
     /// Row log of the head calls, when --vocab-trim-rowlog is on.
     HeadRowLogStats head_rowlog{};
+    /// Host wall time (steady_clock, nanoseconds) of this session's
+    /// speculative cycles, read at synchronisations the cycle already makes:
+    /// drafting (MTP heads or the DFlash2 pass) and target verification.
+    /// DecodeStep and DecodeBatchImpl state each interval's bounds. A
+    /// batched cycle's intervals count in full for every request in it.
+    /// Logging only: no decision reads them.
+    std::uint64_t draft_ns{0};
+    std::uint64_t verify_ns{0};
   };
   [[nodiscard]] const SpeculativeStats& Statistics() const noexcept;
+  /// The drafter of this session's speculative cycles: "dflash2", "mtp", or
+  /// null without one.
+  [[nodiscard]] const char* DrafterName() const noexcept {
+    return D2Enabled() ? "dflash2" : MtpEnabled() ? "mtp" : nullptr;
+  }
   /// PLE rows gathered by this execution slot since creation; zero without
   /// a PLE table.
   [[nodiscard]] NgramTotals NgramRowTotals() const noexcept;

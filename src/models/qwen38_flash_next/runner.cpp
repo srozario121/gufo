@@ -48,6 +48,24 @@ using namespace gufo::ext;
 using QwenFlashNextModel = models::qwen38_flash_next::Model;
 using QwenFlashNextSession = models::qwen38_flash_next::Session;
 
+/// The drafter's and the verifier's host wall time over one decode step
+/// (SpeculativeStats::draft_ns, verify_ns) and the drafter's name, for the
+/// request's completed log line. Nothing for a step that neither drafted nor
+/// verified a chain.
+void AddStepDrafterTiming(const Session& session,
+                          const Session::SpeculativeStats& before,
+                          const Session::SpeculativeStats& after,
+                          TextDecodeStep* step) {
+  const std::uint64_t draft_ns = after.draft_ns - before.draft_ns;
+  const std::uint64_t verify_ns = after.verify_ns - before.verify_ns;
+  const char* drafter = session.DrafterName();
+  if (drafter == nullptr || (draft_ns == 0 && verify_ns == 0))
+    return;
+  step->draft_ms = static_cast<double>(draft_ns) / 1e6;
+  step->verify_ms = static_cast<double>(verify_ns) / 1e6;
+  step->drafter = drafter;
+}
+
 /// The trimmed head's counters (head_trim.hpp) over one decode step, as
 /// TextDecodeStep::counters. The counters are the model's, so a batched step
 /// covers every request of the batch: `head` reports the head statistics
@@ -743,6 +761,7 @@ public:
     step.lookup_accepted_tokens =
         stats_after.lookup_accepted - stats_before.lookup_accepted;
     AddHeadTrimCounters(*model_, stats_before, stats_after, &step);
+    AddStepDrafterTiming(qfn.session(), stats_before, stats_after, &step);
     return step;
   }
 
@@ -846,6 +865,7 @@ public:
       AddHeadTrimCounters(*model_, before[i], stats, &step,
                           first_report || !model_->HeadCountOnce(),
                           first_report);
+      AddStepDrafterTiming(state.session(), before[i], stats, &step);
     }
     return steps;
   }

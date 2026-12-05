@@ -321,6 +321,13 @@ struct TextDecodeStep {
   std::size_t draft_accepted_tokens{0};
   std::size_t lookup_tokens{0};
   std::size_t lookup_accepted_tokens{0};
+  /// Host wall time of this step's drafting and of its target verification
+  /// passes over drafted tokens, in milliseconds, and the drafter's name
+  /// ("mtp", "dflash2"). Empty `drafter` when the runner does not time its
+  /// drafter or the step did not speculate. Logging only.
+  double draft_ms{0.0};
+  double verify_ms{0.0};
+  std::string drafter{};
   /// Model-specific counters of this step. The host sums them per request by
   /// name, in first-reported order, and publishes the sums in the usage
   /// `gufo` object, the generation log line and, for plain counters, /metrics

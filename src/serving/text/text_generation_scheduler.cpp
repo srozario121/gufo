@@ -2030,6 +2030,7 @@ struct TextGenerationScheduler::Impl {
       request->result.draft_accepted_tokens += step.draft_accepted_tokens;
       request->result.lookup_tokens += step.lookup_tokens;
       request->result.lookup_accepted_tokens += step.lookup_accepted_tokens;
+      AddDrafterTiming(step, &request->result);
       if (!step.counters.empty())
         AddRunnerCounters(step.counters, &request->result.runner_counters);
 
@@ -2348,6 +2349,7 @@ struct TextGenerationScheduler::Impl {
       item.request->result.lookup_tokens += step.lookup_tokens;
       item.request->result.lookup_accepted_tokens +=
           step.lookup_accepted_tokens;
+      AddDrafterTiming(step, &item.request->result);
       if (!step.counters.empty())
         AddRunnerCounters(step.counters, &item.request->result.runner_counters);
 
