@@ -283,9 +283,10 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
                   std::to_string(kFlashNextDflash2MaxDraftTokens) +
                   " (one drafter block); omit it or pass 1.." +
                   std::to_string(kFlashNextDflash2MaxDraftTokens));
-            flags.max_draft_tokens = static_cast<std::uint32_t>(
-                std::min<std::size_t>(config.draft_tokens,
-                                      std::numeric_limits<std::uint32_t>::max()));
+            flags.max_draft_tokens =
+                static_cast<std::uint32_t>(std::min<std::size_t>(
+                    config.draft_tokens,
+                    std::numeric_limits<std::uint32_t>::max()));
           }
           ApplySpeculativeSettings(
               ResolveSpeculativeSettings(provider, speculative_backend, flags),
