@@ -1066,8 +1066,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
       .rope_scaling = rope_scaling,
   };
   // The served limit (serve --draft-tokens for Flash-Next; otherwise the
-  // provider default of seven).
-  if (use_mtp && options.speculative.max_draft_tokens != 0)
+  // provider default of seven). DFlash2 takes it too, so a limit above its
+  // seven-draft block is refused at load (Model::Load) instead of ignored.
+  if ((use_mtp || use_dflash) && options.speculative.max_draft_tokens != 0)
     model_options.max_draft_tokens = options.speculative.max_draft_tokens;
   // Before the weights load, as the serve flags' own validation is.
   if (!ApplyDraftVocabOptions(options.provider_options, use_mtp, &model_options,

@@ -135,10 +135,22 @@ std::shared_ptr<Model> Model::Load(
     AssignError(error_msg, "MTP and DFlash2 drafters are exclusive");
     return nullptr;
   }
-  if ((!options.mtp_model_path.empty() || !options.dflash_model_path.empty()) &&
+  if (!options.mtp_model_path.empty() &&
       options.max_draft_tokens > kMaxMtpDraftTokens) {
     AssignError(error_msg,
                 "Flash-Next MTP supports at most fourteen draft tokens");
+    return nullptr;
+  }
+  // The MTP depth limit does not reach DFlash2: one drafter block proposes
+  // at most kMaxDraft tokens, and PendingDecode::d2_top and the request
+  // arrays hold that many.
+  static_assert(static_cast<std::uint32_t>(Dflash2::kMaxDraft) ==
+                kMaxBatchedMtpDraftTokens);
+  if (!options.dflash_model_path.empty() &&
+      options.max_draft_tokens >
+          static_cast<std::uint32_t>(Dflash2::kMaxDraft)) {
+    AssignError(error_msg,
+                "Flash-Next DFlash2 supports at most seven draft tokens");
     return nullptr;
   }
   m->options_ = options;

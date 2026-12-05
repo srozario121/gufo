@@ -31,6 +31,10 @@ namespace {
 // progress for tens of seconds.
 constexpr std::uint64_t kMinStallTimeoutMs = 60000;
 
+// Flash-Next's DFlash2 drafter block (Dflash2::kMaxDraft, which the model's
+// loader enforces too); --draft-tokens above it is refused for dflash2.
+constexpr std::size_t kFlashNextDflash2MaxDraftTokens = 7;
+
 std::optional<ReasoningEffort> ParseReasoningEffort(std::string_view value) {
   if (value == "minimal") {
     return ReasoningEffort::kMinimal;
@@ -267,10 +271,22 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
           // --draft-tokens reaches Flash-Next (the engine refuses a limit
           // above fourteen).
           SpeculativeFlags flags;
-          if (provider.id == "flash-next-q4" && config.draft_tokens_given)
+          if (provider.id == "flash-next-q4" && config.draft_tokens_given) {
+            // DFlash2 proposes one block of at most seven drafts
+            // (Dflash2::kMaxDraft): refuse a deeper limit rather than clamp
+            // it, so an MTP render is never served silently as DFlash2.
+            if (speculative_config.backend == TextSpeculativeBackend::kDFlash &&
+                config.draft_tokens > kFlashNextDflash2MaxDraftTokens)
+              throw std::invalid_argument(
+                  "--draft-tokens " + std::to_string(config.draft_tokens) +
+                  " exceeds --speculative dflash2's limit of " +
+                  std::to_string(kFlashNextDflash2MaxDraftTokens) +
+                  " (one drafter block); omit it or pass 1.." +
+                  std::to_string(kFlashNextDflash2MaxDraftTokens));
             flags.max_draft_tokens = static_cast<std::uint32_t>(
                 std::min<std::size_t>(config.draft_tokens,
                                       std::numeric_limits<std::uint32_t>::max()));
+          }
           ApplySpeculativeSettings(
               ResolveSpeculativeSettings(provider, speculative_backend, flags),
               &options->speculative);
