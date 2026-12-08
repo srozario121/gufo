@@ -33,6 +33,7 @@
 #include "src/runtime/logging/logging.hpp"
 #include "src/serving/api/responses_logprobs.hpp"
 #include "src/serving/text/chat_request.hpp"
+#include "src/serving/text/generation_metrics.hpp"
 #include "src/serving/text/generation_parse/cpp/generation_parse.hpp"
 #include "src/serving/text/response_format.hpp"
 #include "src/serving/text/sampling_request.hpp"
@@ -237,6 +238,7 @@ GufoChatFinishReason CFinishReason(
 struct MetricsHolder {
   std::string component_cache_json;
   std::string timings_json;
+  std::string runner_counters_json;
   GufoChatMetrics raw{};
 
   MetricsHolder(const MetricsHolder&) = delete;
@@ -248,6 +250,8 @@ struct MetricsHolder {
     if (result.component_cache)
       component_cache_json = ComponentCacheJson(*result.component_cache).dump();
     timings_json = GenerationTimings(result).dump();
+    if (!result.runner_counters.empty())
+      runner_counters_json = RunnerCountersJson(result.runner_counters).dump();
     raw = GufoChatMetrics{
         .prompt_tokens = result.prompt_tokens,
         .completion_tokens = result.completion_tokens,
@@ -289,6 +293,7 @@ struct MetricsHolder {
         .execution_plan = CBytes(result.execution_plan),
         .component_cache_json = CBytes(component_cache_json),
         .timings_json = CBytes(timings_json),
+        .runner_counters_json = CBytes(runner_counters_json),
     };
   }
 };
