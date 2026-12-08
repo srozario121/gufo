@@ -218,6 +218,12 @@ public:
     std::size_t draft_accepted_tokens{0};
     std::size_t lookup_tokens{0};
     std::size_t lookup_accepted_tokens{0};
+    /// Host wall time in the drafter and in target verification passes over
+    /// drafted tokens, summed over the request's steps (TextDecodeStep), and
+    /// the drafter that ran; `drafter` stays empty when no step reported one.
+    double draft_ms{0.0};
+    double verify_ms{0.0};
+    std::string drafter;
     /// Hashed n-gram embedding rows gathered for this request, split by how
     /// each was served.
     std::size_t ngram_rows{0};
@@ -468,6 +474,17 @@ public:
     return std::nullopt;
   }
 };
+
+/// Adds a decode step's drafter timing to a request's sums. A step without a
+/// drafter name reported none and leaves the sums and name as they are.
+inline void AddDrafterTiming(const ext::TextDecodeStep& step,
+                             TextGenerationBackend::Result* result) {
+  if (step.drafter.empty())
+    return;
+  result->draft_ms += step.draft_ms;
+  result->verify_ms += step.verify_ms;
+  result->drafter = step.drafter;
+}
 
 inline std::shared_ptr<TextGenerationBackend::GenerationRequest>
 TextGenerationBackend::start_complete(

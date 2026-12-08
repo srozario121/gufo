@@ -48,6 +48,28 @@ using namespace gufo::ext;
 using Qwen4expModel = models::qwen4exp::Model;
 using Qwen4expSession = models::qwen4exp::Session;
 
+/// The drafter's and the verifier's host wall time over one decode step
+/// (SpeculativeStats::draft_ns, verify_ns) and the drafter's name, for the
+/// request's completed log line, when the model reports drafter timing
+/// (ModelTraits::reports_drafter_timing). Nothing for a step that neither
+/// drafted nor verified a chain.
+void AddStepDrafterTiming(const Qwen4expModel& model,
+                          const Qwen4expSession& session,
+                          const Qwen4expSession::SpeculativeStats& before,
+                          const Qwen4expSession::SpeculativeStats& after,
+                          TextDecodeStep* step) {
+  if (!model.traits().reports_drafter_timing())
+    return;
+  const std::uint64_t draft_ns = after.draft_ns - before.draft_ns;
+  const std::uint64_t verify_ns = after.verify_ns - before.verify_ns;
+  const char* drafter = session.DrafterName();
+  if (drafter == nullptr || (draft_ns == 0 && verify_ns == 0))
+    return;
+  step->draft_ms = static_cast<double>(draft_ns) / 1e6;
+  step->verify_ms = static_cast<double>(verify_ns) / 1e6;
+  step->drafter = drafter;
+}
+
 std::vector<std::int32_t> Qwen4expEngineTokens(
     std::span<const TextRunnerToken> tokens) {
   std::vector<std::int32_t> converted;
@@ -712,6 +734,8 @@ public:
     step.lookup_tokens = stats_after.lookup - stats_before.lookup;
     step.lookup_accepted_tokens =
         stats_after.lookup_accepted - stats_before.lookup_accepted;
+    AddStepDrafterTiming(*model_, qfn.session(), stats_before, stats_after,
+                         &step);
     return step;
   }
 
@@ -804,6 +828,7 @@ public:
       step.lookup_tokens = stats.lookup - before[i].lookup;
       step.lookup_accepted_tokens =
           stats.lookup_accepted - before[i].lookup_accepted;
+      AddStepDrafterTiming(*model_, state.session(), before[i], stats, &step);
     }
     return steps;
   }

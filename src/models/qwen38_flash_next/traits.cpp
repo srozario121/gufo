@@ -114,6 +114,9 @@ public:
   [[nodiscard]] bool non_blocking_compute_streams() const noexcept override {
     return true;
   }
+  [[nodiscard]] bool reports_drafter_timing() const noexcept override {
+    return true;
+  }
 };
 
 }  // namespace

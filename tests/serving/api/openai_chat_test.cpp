@@ -705,6 +705,68 @@ void TestCachedPrefillMetrics() {
          "Usage explains cache misses without exposing prompt text");
 }
 
+// The completed line's drafter timing (ai-hub 254.8): draft_ms, verify_ms and
+// drafter beside draft_rounds when the request speculated, absent otherwise.
+void TestDrafterTimingLogKeys() {
+  using Result = gufo::server::TextGenerationBackend::Result;
+  const auto has = [](const std::string& line, std::string_view key) {
+    return line.find(std::string(" ") + std::string(key) + "=") !=
+           std::string::npos;
+  };
+
+  Result plain;
+  const auto plain_line = gufo::server::GenerationLogDetails(plain);
+  Expect(plain_line.find(" draft_rounds=0") != std::string::npos &&
+             !has(plain_line, "draft_ms") && !has(plain_line, "verify_ms") &&
+             !has(plain_line, "drafter"),
+         "A request without speculation logs no drafter timing keys");
+
+  // Steps are summed in the scheduler; a step without a drafter adds nothing.
+  Result mtp;
+  gufo::ext::TextDecodeStep step;
+  step.draft_rounds = 2;
+  step.draft_tokens = 6;
+  step.draft_accepted_tokens = 4;
+  step.draft_ms = 1.25;
+  step.verify_ms = 10.0;
+  step.drafter = "mtp";
+  for (int i = 0; i < 2; ++i) {
+    mtp.draft_rounds += step.draft_rounds;
+    mtp.draft_tokens += step.draft_tokens;
+    mtp.draft_accepted_tokens += step.draft_accepted_tokens;
+    gufo::server::AddDrafterTiming(step, &mtp);
+  }
+  gufo::server::AddDrafterTiming(gufo::ext::TextDecodeStep{}, &mtp);
+  const auto mtp_line = gufo::server::GenerationLogDetails(mtp);
+  Expect(mtp_line.find(" draft_accepted=8 draft_proposed=12 draft_rounds=4 "
+                       "draft_ms=2.5 verify_ms=20.0 drafter=mtp") !=
+             std::string::npos,
+         "An MTP request logs draft_ms, verify_ms and drafter after "
+         "draft_rounds, to one decimal");
+
+  Result dflash2;
+  dflash2.draft_rounds = 3;
+  dflash2.draft_tokens = 9;
+  dflash2.draft_accepted_tokens = 5;
+  dflash2.draft_ms = 0.04;
+  dflash2.verify_ms = 31.96;
+  dflash2.drafter = "dflash2";
+  const auto d2_line = gufo::server::GenerationLogDetails(dflash2);
+  Expect(d2_line.find(" draft_rounds=3 draft_ms=0.0 verify_ms=32.0 "
+                      "drafter=dflash2") != std::string::npos,
+         "A DFlash2 request logs its drafter and rounded timings");
+
+  // A runner that does not time its drafter reports rounds alone.
+  Result untimed;
+  untimed.draft_rounds = 1;
+  untimed.draft_tokens = 3;
+  const auto untimed_line = gufo::server::GenerationLogDetails(untimed);
+  Expect(untimed_line.find(" draft_rounds=1") != std::string::npos &&
+             !has(untimed_line, "draft_ms") &&
+             !has(untimed_line, "verify_ms") && !has(untimed_line, "drafter"),
+         "Rounds without a timed drafter log no drafter timing keys");
+}
+
 void TestToolCallsAreStructured() {
   FakeBackend backend;
   backend.pieces = {
@@ -8044,6 +8106,7 @@ int main() {
   TestStreamingWithoutUsage();
   TestUtf8Output();
   TestCachedPrefillMetrics();
+  TestDrafterTimingLogKeys();
   TestBackendSamplingDefaults();
   TestModelSamplingDefaults();
   TestProviderSamplingDefaults();

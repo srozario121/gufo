@@ -337,9 +337,23 @@ public:
     /// Of drafted/accepted: proposals copied by prompt lookup.
     std::uint64_t lookup{0};
     std::uint64_t lookup_accepted{0};
+    /// Host wall time (steady_clock, nanoseconds) of this session's
+    /// speculative cycles, read at synchronisations the cycle already makes:
+    /// drafting (MTP heads or the DFlash2 pass) and target verification.
+    /// DecodeStep and DecodeBatchImpl state each interval's bounds. A
+    /// batched cycle's intervals count in full for every request in it.
+    /// Logging only: no decision reads them, and only a model whose traits
+    /// report drafter timing (ModelTraits::reports_drafter_timing) logs them.
+    std::uint64_t draft_ns{0};
+    std::uint64_t verify_ns{0};
   };
   [[nodiscard]] const SpeculativeStats& Statistics() const noexcept {
     return stats_;
+  }
+  /// The drafter of this session's speculative cycles: "dflash2", "mtp", or
+  /// null without one.
+  [[nodiscard]] const char* DrafterName() const noexcept {
+    return D2Enabled() ? "dflash2" : MtpEnabled() ? "mtp" : nullptr;
   }
   /// PLE rows gathered by this execution slot since creation; zero without
   /// a PLE table.

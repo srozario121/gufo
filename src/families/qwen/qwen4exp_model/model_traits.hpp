@@ -104,6 +104,12 @@ public:
   [[nodiscard]] virtual bool non_blocking_compute_streams() const noexcept {
     return false;
   }
+  /// Whether the runner reports each decode step's drafter and verifier
+  /// host wall time (TextDecodeStep::draft_ms, verify_ms, drafter), which
+  /// the completed log line shows. Logging only. Default: none, as upstream.
+  [[nodiscard]] virtual bool reports_drafter_timing() const noexcept {
+    return false;
+  }
 
   /// Accepts a validated trunk or draft Config. Default: its geometry is
   /// geometry(). Config::FromGguf admits every known geometry; this is
