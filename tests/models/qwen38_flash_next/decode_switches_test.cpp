@@ -54,14 +54,14 @@ void TestEnvironment() {
     const char* overlap;
     bool ok, disable_graphs, disable_overlap;
   };
-  for (const Case& c : {Case{nullptr, nullptr, true, false, false},
-                        Case{"0", "0", true, false, false},
-                        Case{"1", nullptr, true, true, false},
-                        Case{nullptr, "1", true, false, true},
-                        Case{"1", "1", true, true, true},
-                        Case{"", "0", true, false, false},
-                        Case{"yes", nullptr, false, false, false},
-                        Case{"0", "on", false, false, false}}) {
+  for (const Case& c :
+       {Case{nullptr, nullptr, true, false, false},
+        Case{"0", "0", true, false, false},
+        Case{"1", nullptr, true, true, false},
+        Case{nullptr, "1", true, false, true}, Case{"1", "1", true, true, true},
+        Case{"", "0", true, false, false},
+        Case{"yes", nullptr, false, false, false},
+        Case{"0", "on", false, false, false}}) {
     Set(graphs, c.graphs);
     Set(overlap, c.overlap);
     const std::string label = std::string("graphs=") +
