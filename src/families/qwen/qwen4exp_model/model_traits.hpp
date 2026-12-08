@@ -135,6 +135,13 @@ public:
   [[nodiscard]] virtual bool head_trim_drafts_compact() const noexcept {
     return false;
   }
+  /// Under a trimmed Q8_0 target head, whether the fallback runs the fused
+  /// quantize-and-read kernels (kernels_head_trim.hip.cpp, with the second
+  /// tier) rather than the head's own GEMV over chosen rows and flagged
+  /// inputs. Default: the head's own kernel.
+  [[nodiscard]] virtual bool head_trim_fused_fallback() const noexcept {
+    return false;
+  }
 
   /// Accepts a validated trunk or draft Config. Default: its geometry is
   /// geometry(). Config::FromGguf admits every known geometry; this is

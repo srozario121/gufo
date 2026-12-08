@@ -1236,6 +1236,94 @@ void CheckQ6KHeadWidths() {
     (void)hipFree(p);
 }
 
+/// The trimmed Q8_0 head (Qwen4's UD-Q8_K_XL, qwen4exp_mmq_q8_0_dense_vec_rows):
+/// over a compact copy of chosen rows, and over the full head re-reading
+/// chosen rows for flagged inputs only, every written logit equals the full
+/// head's GEMV (qwen4exp_mmq_q8_0_dense_vec_preq) at the same 1..8 inputs,
+/// bit for bit; unflagged inputs and unread rows stay untouched.
+void CheckQ8HeadRows() {
+  constexpr int rows = 1027, cols = 2048, tokens = 8;
+  constexpr std::size_t kBlockBytes = 34;  // block_q8_0
+  const std::size_t row_bytes = std::size_t{cols / 32} * kBlockBytes;
+  std::vector<std::uint8_t> w(std::size_t{rows} * row_bytes);
+  std::uint32_t seed = 8080;
+  for (std::size_t b = 0; b < w.size() / kBlockBytes; ++b) {
+    auto* blk = w.data() + b * kBlockBytes;
+    const __half d = __float2half(0.0004F + 0.0003F * (b % 5));
+    std::memcpy(blk, &d, sizeof(d));
+    for (int i = 0; i < 32; ++i)
+      blk[2 + i] = static_cast<std::uint8_t>(NextRandom(&seed));
+  }
+  std::vector<float> x(tokens * cols);
+  for (auto& v : x)
+    v = Uniform(&seed, 1.0F);
+  std::vector<std::int32_t> chosen;
+  for (int r = 0; r < rows; r += 3)
+    chosen.push_back(r);
+  chosen.push_back(rows - 1);
+  const int m = static_cast<int>(chosen.size());
+  std::vector<std::uint8_t> compact(std::size_t{m} * row_bytes);
+  for (int i = 0; i < m; ++i)
+    std::memcpy(compact.data() + std::size_t{i} * row_bytes,
+                w.data() + std::size_t{chosen[i]} * row_bytes, row_bytes);
+  std::vector<std::int32_t> flags(tokens, 0);
+  flags[0] = flags[3] = flags[6] = 1;
+  auto* dw = Upload(w);
+  auto* dc = Upload(compact);
+  auto* dx = Upload(x);
+  auto* dids = Upload(chosen);
+  auto* dflags = Upload(flags);
+  void* dq = nullptr;
+  CheckHip(hipMalloc(&dq, qwen4exp_mmq_q8_1_bytes(tokens, cols)), "hipMalloc");
+  if (qwen4exp_mmq_quantize_q8_1(dx, dq, tokens, cols, nullptr))
+    throw std::runtime_error("Q8_0 head input quantization failed");
+  for (int n = 1; n <= tokens; ++n) {
+    auto* ref = Upload(std::vector<float>(std::size_t{n} * rows, 0.0F));
+    if (qwen4exp_mmq_q8_0_dense_vec_preq(dw, nullptr, dq, ref, rows, n, cols,
+                                         nullptr))
+      throw std::runtime_error("Q8_0 head launch failed");
+    const auto reference = Download(ref, std::size_t{n} * rows);
+    auto* out = Upload(std::vector<float>(std::size_t{n} * m, -1.0F));
+    if (qwen4exp_mmq_q8_0_dense_vec_rows(dc, dq, out, m, n, cols, m, nullptr,
+                                         nullptr, nullptr))
+      throw std::runtime_error("compact Q8_0 head launch failed");
+    const auto got = Download(out, std::size_t{n} * m);
+    for (int j = 0; j < n; ++j)
+      for (int i = 0; i < m; ++i)
+        if (std::memcmp(&got[std::size_t{j} * m + i],
+                        &reference[std::size_t{j} * rows + chosen[i]],
+                        sizeof(float)) != 0)
+          throw std::runtime_error("compact Q8_0 row differs: n=" +
+                                   std::to_string(n));
+    auto* full = Upload(std::vector<float>(std::size_t{n} * rows, -1.0F));
+    if (qwen4exp_mmq_q8_0_dense_vec_rows(dw, dq, full, m, n, cols, rows, dids,
+                                         dflags, nullptr))
+      throw std::runtime_error("flagged Q8_0 head launch failed");
+    const auto fgot = Download(full, std::size_t{n} * rows);
+    for (int j = 0; j < n; ++j)
+      for (int r = 0; r < rows; ++r) {
+        const bool read =
+            flags[j] != 0 && std::binary_search(chosen.begin(), chosen.end(),
+                                                static_cast<std::int32_t>(r));
+        const float expect =
+            read ? reference[std::size_t{j} * rows + r] : -1.0F;
+        if (std::memcmp(&fgot[std::size_t{j} * rows + r], &expect,
+                        sizeof(float)) != 0)
+          throw std::runtime_error("flagged Q8_0 row differs: n=" +
+                                   std::to_string(n));
+      }
+    for (void* p : {static_cast<void*>(ref), static_cast<void*>(out),
+                    static_cast<void*>(full)})
+      (void)hipFree(p);
+  }
+  for (void* p : {static_cast<void*>(dw), static_cast<void*>(dc),
+                  static_cast<void*>(dx), static_cast<void*>(dids),
+                  static_cast<void*>(dflags), dq})
+    (void)hipFree(p);
+  std::cout << "Q8_0 head rows kernel: compact and flagged rows equal the "
+               "head GEMV's bits at 1..8 inputs\n";
+}
+
 /// Routing over `experts` with host-built tile maps for one token range.
 struct Routing {
   std::vector<std::int32_t> ids;
@@ -1730,6 +1818,7 @@ int main() {
     CheckGatedDecodeShape();
     CheckGatedDecodeShape(true);
     CheckQ6KHeadWidths();
+    CheckQ8HeadRows();
     CheckGatedWideShape();
     bool routes = true;
     for (const auto gate : {q::WeightType::kQ4_K, q::WeightType::kQ5_K})

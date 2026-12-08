@@ -1074,6 +1074,7 @@ bool DeviceModel::SetHeadTrim(std::span<const std::int32_t> ids,
   head_trim_.head = full;
   head_trim_.head.data = head;
   head_trim_.q6k = q6k;
+  head_trim_.rows_kernel = q6k;
   head_trim_.head.rows = padded_rows;
   head_trim_.inverse = static_cast<const std::int32_t*>(inverse_map);
   head_trim_.ids = static_cast<const std::int32_t*>(id_map);
@@ -1126,8 +1127,9 @@ bool DeviceModel::SetHeadTrimTier2(std::uint32_t rows, float threshold,
     return fail(
         "--vocab-trim-tier2 needs the trimmed head and a fallback "
         "threshold above 0");
-  if (head_trim_.q6k)
-    return fail("--vocab-trim-tier2 needs a Q8_0 output head");
+  if (head_trim_.rows_kernel)
+    return fail(
+        "--vocab-trim-tier2 needs a Q8_0 output head and the fused fallback");
   if (rows >= output_.rows)
     return fail("--vocab-trim-tier2 must be below the vocabulary size");
   if (!(threshold <= 1.0F))

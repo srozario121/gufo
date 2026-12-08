@@ -20,6 +20,7 @@ and batch controllers decide exactly as v0.41.0's
 | `max_mtp_draft_tokens` | 7 | 14 | C: --draft-tokens limit, [mtp-depth] line, served limit |
 | `reads_decode_switches` | false | true | D: GUFO_DISABLE_* env and the startup line |
 | `wide16_verification` | false | true | E: max_verify_rows, scratch sizes, vector_rows, the one-pass Forward and its graphs, the engine route |
+| `head_trim_fused_fallback` | false | true | F/I: a trimmed Q8_0 head's fallback: Flash-Next's fused quantize-and-read kernels (with the second tier), or the head's own GEMV over chosen rows (Qwen4's UD-Q8_K_XL) |
 | `head_trim_drafts_compact` | false | true | F/I: under an opt-in trimmed head, whether the MTP draft reads the compact rows (Qwen4 keeps its draft tables) |
 
 Options declared per model in extension.json gate the rest: C's
@@ -44,7 +45,7 @@ MTP heads keep v0.41.0's code, and every head mode is inline.
 | E wide16 | 33, 39, 40 | done after F |
 | E wide16 | 42 | style: left to the formatter |
 | F trimmed head | 23-32, 43, 47 | done in three logical steps (host parts and runner counters; kernels in a new kernels_head_trim.hip.cpp; device/executor/engine/runner, as of the served line), then 47 |
-| I Qwen4 trim | 55-59 | done: 55 (runs and references into the shared head_trim.hpp), 56 (a copy of #1696's Q6_K head kernel over chosen rows and flagged inputs, the head kernel untouched), 57+58+59 (Q6_K compact projection through HeadQ6K, Q6_K fallback through the copy; Q8_0 heads take F's shared path). 54 dropped: #1657 is in v0.41.0 |
+| I Qwen4 trim | 55-59 | done: 55 (runs and references into the shared head_trim.hpp), 56 (a copy of #1696's Q6_K head kernel over chosen rows and flagged inputs, the head kernel untouched), 57+58+59 (Q6_K compact projection through HeadQ6K, Q6_K fallback through the copy). Q8_0, per the user's decision: a dedicated path (72401d97's head_rows instantiations of v0.41.0's Q8_0 GEMV; HeadRows for the compact projection and the fallback; calls past kVecBatch rows keep the full head), chosen by `head_trim_fused_fallback` (Qwen4 default), Flash-Next keeping its fused kernels. 54 dropped: #1657 is in v0.41.0 |
 | G chores | 20, 41, 44, 49, 53 | this file replaces 20/41/49; caps (44, 53) not needed so far |
 
 Departure from the v0.40 port (09): `MtpLengthState` keeps upstream's seven
@@ -78,6 +79,19 @@ nix shell --inputs-from . nixpkgs#clang-tools -c python3 tools/ci/check-format.p
 cmake --preset cpu-test && cmake --build --preset pr
 ctest --preset cpu-test -R 'qwen4_35b_a3b\.|qwen38_flash_next\.|qwen4exp\.|cache_retention|component_text_cache|openai_chat|text_generation_scheduler|serve_cli|cli_parity|gufo_help|qwen_draft_vocab'
 ```
+
+GPU, Qwen4 UD-Q8_K_XL trimmed Q8_0 head (required before serving it): trimmed
+rows == the full head, bit for bit, at every width the target head runs:
+1..8 rows (`qwen4exp.routed_wmma_ops` CheckQ8HeadRows: compact copy and
+flagged re-reads against `qwen4exp_mmq_q8_0_dense_vec_preq`), and in the
+passes past eight rows (prefill tails, batched decode up to 64 rows, wide
+copies), where #1679's F16 projection route (DenseF16Route: Q8_0, at least
+2048 rows, at most 2560 columns) or the int8 WMMA route takes the head.
+HeadProject keeps the full head for those calls on this path, so check that
+they still produce the full head's logits and that a decode, a verification
+and a batch with the trim on match a trim-off run on the scored tokens; then
+the same comparison for Flash-Next's fused path, whose compact copy does go
+through those routes (compact rows vs full rows at 9-64 rows).
 
 GPU, trimmed head (new on v0.41): `qwen4exp.head_trim_ops` (the shared
 kernels; FullHeadRead against v0.41.0's Q8_0 Dense bit for bit, which also

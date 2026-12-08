@@ -1536,6 +1536,20 @@ bool Executor::HeadProject(const float* x, float* out, std::uint32_t rows,
   if (trim == nullptr)
     return batch ? DenseBatch(full, x, out, rows, error_msg)
                  : Dense(full, x, out, rows, error_msg);
+  if (trim->rows_kernel && !trim->q6k &&
+      (rows > kVecBatch || MatrixRows(rows))) {
+    // A Q8_0 head on its own kernel: past kVecBatch rows (and in prefill)
+    // the full projection changes kernels, so such a call keeps the full
+    // head and a trimmed row always scores as the full head does at the
+    // same width. No row of it is deferred.
+    if (head_defer_ != nullptr &&
+        !Check(hipMemsetAsync(head_defer_, 0, rows * sizeof(std::int32_t),
+                              stream_),
+               "deferred head flags", error_msg))
+      return false;
+    return batch ? DenseBatch(full, x, out, rows, error_msg)
+                 : Dense(full, x, out, rows, error_msg);
+  }
   if (rows == 0 || rows > kHeadTrimMaxRows) {
     AssignError(error_msg, "trimmed head: logit rows outside 1..64");
     return false;
@@ -1608,55 +1622,91 @@ bool Executor::TrimHeadProject(const float* x, std::uint32_t rows, bool batch,
   // independently, so each compact row has its full-head row's bits.
   if (trim->q6k)
     return HeadQ6K(trim->head, x, head_compact_, rows, error_msg);
+  // A Q8_0 compact copy on the head's own GEMV (at most kVecBatch rows here,
+  // HeadProject): the kernel Dense runs for the full head at this width.
+  if (trim->rows_kernel)
+    return HeadRows(trim->head, x, head_compact_, rows, trim->head.rows,
+                    nullptr, trim->head.rows, nullptr, error_msg);
   return batch ? DenseBatch(trim->head, x, head_compact_, rows, error_msg)
                : Dense(trim->head, x, head_compact_, rows, error_msg);
 }
 
-const std::int32_t* Executor::HeadFallbackPassQ6K(const float* x, float* out,
-                                                  std::uint32_t rows) const {
-  // The Q6_K head re-read for the flagged rows: HeadQ6K's quantization of
-  // the same eight-row pieces, and the head kernel's copy over chosen rows
-  // (qwen4exp_mmq_q6_K_dense_vec_rows), which writes only flagged inputs
-  // and, with --vocab-trim-fallback-skip-scored, reads only the rows the
-  // compact copy did not score.
-  const auto& full = model_->output_q6k();
-  const auto* trim = model_->head_trim();
-  const std::uint32_t vocab = full.rows;
-  const std::int32_t* list = trim->skip_scored ? trim->unscored : nullptr;
-  const std::uint32_t total = trim->skip_scored ? trim->n_unscored : vocab;
+bool Executor::HeadRows(const DeviceTensor& w, const float* x, float* out,
+                        std::uint32_t n_tokens, std::uint32_t stride_out,
+                        const std::int32_t* row_ids, std::uint32_t n_rows,
+                        const std::int32_t* flags,
+                        std::string* error_msg) const {
+  // HeadQ6K's eight-row pieces and quantization, and the kernel the full
+  // head of this format runs at these widths (Q6_K: HeadQ6K's at any width;
+  // Q8_0: Dense's vector GEMV, at most kVecBatch rows); only the rows, the
+  // output stride and the flagged inputs differ.
+  const bool q8 = w.type == GgmlType::kQ8_0;
+  if ((!q8 && w.type != GgmlType::kQ6_K) || (q8 && n_tokens > kVecBatch)) {
+    AssignError(error_msg, "trimmed head rows: unsupported format or width");
+    return false;
+  }
   constexpr std::uint32_t kRows = 8;
-  for (std::uint32_t r0 = 0; r0 < rows; r0 += kRows) {
-    const std::uint32_t n = std::min(kRows, rows - r0);
-    const float* src = x + static_cast<std::size_t>(r0) * full.cols;
+  for (std::uint32_t r0 = 0; r0 < n_tokens; r0 += kRows) {
+    const std::uint32_t rows = std::min(kRows, n_tokens - r0);
+    const float* src = x + static_cast<std::size_t>(r0) * w.cols;
     Q8Input q;
-    if (!Quantize(src, n, full.cols, &q, nullptr))
-      return nullptr;
+    if (!Quantize(src, rows, w.cols, &q, error_msg))
+      return false;
     const void* input = q.data;
     if (input == nullptr) {
       void* slot = s_.x_q8[q8_slot_];
       q8_slot_ ^= 1u;
-      if (qwen4exp_mmq_quantize_q8_1(src, slot, static_cast<int>(n),
-                                     static_cast<int>(full.cols),
-                                     stream_) != 0)
-        return nullptr;
+      if (qwen4exp_mmq_quantize_q8_1(src, slot, static_cast<int>(rows),
+                                     static_cast<int>(w.cols),
+                                     stream_) != 0) {
+        AssignError(error_msg, "activation quantization failed");
+        return false;
+      }
       input = slot;
     }
-    if (qwen4exp_mmq_q6_K_dense_vec_rows(
-            full.data, input, out + static_cast<std::size_t>(r0) * vocab,
-            static_cast<int>(total), static_cast<int>(n),
-            static_cast<int>(full.cols), static_cast<int>(vocab), list,
-            head_flags_ + r0, stream_) != 0)
-      return nullptr;
+    float* const dst = out + static_cast<std::size_t>(r0) * stride_out;
+    const std::int32_t* const chunk_flags =
+        flags != nullptr ? flags + r0 : nullptr;
+    if ((q8 ? qwen4exp_mmq_q8_0_dense_vec_rows(
+                  w.data, input, dst, static_cast<int>(n_rows),
+                  static_cast<int>(rows), static_cast<int>(w.cols),
+                  static_cast<int>(stride_out), row_ids, chunk_flags, stream_)
+            : qwen4exp_mmq_q6_K_dense_vec_rows(
+                  w.data, input, dst, static_cast<int>(n_rows),
+                  static_cast<int>(rows), static_cast<int>(w.cols),
+                  static_cast<int>(stride_out), row_ids, chunk_flags,
+                  stream_)) != 0) {
+      AssignError(error_msg, "trimmed head projection failed");
+      return false;
+    }
   }
-  return head_flags_;
+  return true;
+}
+
+const std::int32_t* Executor::HeadFallbackPassRows(const float* x, float* out,
+                                                   std::uint32_t rows) const {
+  // The head re-read for the flagged rows through its own kernel over
+  // chosen rows (HeadRows): only flagged inputs are written and, with
+  // --vocab-trim-fallback-skip-scored, only the rows the compact copy did
+  // not score are read. An unflagged launch returns at once.
+  const auto* trim = model_->head_trim();
+  const auto& full = trim->q6k ? model_->output_q6k() : model_->output();
+  const std::uint32_t vocab = full.rows;
+  const bool ok =
+      trim->skip_scored
+          ? HeadRows(full, x, out, rows, vocab, trim->unscored,
+                     trim->n_unscored, head_flags_, nullptr)
+          : HeadRows(full, x, out, rows, vocab, nullptr, vocab, head_flags_,
+                     nullptr);
+  return ok ? head_flags_ : nullptr;
 }
 
 const std::int32_t* Executor::HeadFallbackPass(const float* x, float* out,
                                                std::uint32_t rows) const {
   const auto& full = model_->output();
   const auto* trim = model_->head_trim();
-  if (trim->q6k)
-    return HeadFallbackPassQ6K(x, out, rows);
+  if (trim->rows_kernel)
+    return HeadFallbackPassRows(x, out, rows);
   const std::uint32_t vocab = full.rows;
   const std::size_t row_bytes = model_->output_row_bytes();
   // The head rows the full pass reads: all of them, or (skip-scored) only

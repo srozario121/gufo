@@ -129,6 +129,9 @@ public:
   [[nodiscard]] bool head_trim_drafts_compact() const noexcept override {
     return true;
   }
+  [[nodiscard]] bool head_trim_fused_fallback() const noexcept override {
+    return true;
+  }
 };
 
 }  // namespace

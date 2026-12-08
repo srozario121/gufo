@@ -879,9 +879,19 @@ private:
   /// head_compact_: HeadQ6K for a Q6_K copy, Dense/DenseBatch otherwise.
   bool TrimHeadProject(const float* x, std::uint32_t rows, bool batch,
                        std::string* error_msg) const;
-  /// HeadFallbackPass over a Q6_K head (output_q6k()); null on failure.
-  const std::int32_t* HeadFallbackPassQ6K(const float* x, float* out,
-                                          std::uint32_t rows) const;
+  /// The head's own kernel over chosen rows (the trimmed head on a Q6_K
+  /// head, or a Q8_0 one at most kVecBatch rows wide): HeadQ6K's pieces and
+  /// quantization; weight rows `row_ids` (null: 0..n_rows-1), only inputs
+  /// flagged in `flags` (null: all) written, input j's row r at
+  /// out[j * stride_out + r]. Each row gets the full head's bits.
+  bool HeadRows(const DeviceTensor& w, const float* x, float* out,
+                std::uint32_t n_tokens, std::uint32_t stride_out,
+                const std::int32_t* row_ids, std::uint32_t n_rows,
+                const std::int32_t* flags, std::string* error_msg) const;
+  /// HeadFallbackPass on the head's own kernel (HeadTrim::rows_kernel);
+  /// null on failure.
+  const std::int32_t* HeadFallbackPassRows(const float* x, float* out,
+                                           std::uint32_t rows) const;
   /// out = (up . x) * silu(gate . x); s_.shexp_gate is scratch.
   /// With `down` (the projection that consumes the result), a wide batch
   /// leaves only that projection's staged input form (F16 rows in

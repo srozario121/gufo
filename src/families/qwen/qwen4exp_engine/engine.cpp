@@ -528,6 +528,7 @@ bool Model::LoadHeadTrim(const ModelOptions& options, std::string* error_msg) {
                             options.head_trim_threshold, error_msg))
     return false;
   device_->SetHeadTrimDraft(traits().head_trim_drafts_compact());
+  device_->SetHeadTrimFusedFallback(traits().head_trim_fused_fallback());
   device_->SetHeadTrimTiming(options.head_trim_timing);
   device_->SetHeadTrimCounters(options.head_trim_counters);
   device_->SetHeadTrimRowLog(options.head_trim_rowlog);
@@ -545,6 +546,7 @@ bool Model::LoadHeadTrim(const ModelOptions& options, std::string* error_msg) {
             << " rows=" << plan.ids.size() << " padded=" << plan.padded_rows
             << " of=" << vocab
             << " head=" << (device_->head_trim()->q6k ? "q6_k" : "q8_0")
+            << " rows_kernel=" << (device_->head_trim()->rows_kernel ? 1 : 0)
             << " draft_compact="
             << (device_->head_trim()->draft ? 1 : 0)
             << " fallback_threshold=" << options.head_trim_threshold

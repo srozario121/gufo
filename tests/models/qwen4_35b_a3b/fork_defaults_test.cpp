@@ -121,6 +121,10 @@ int main() {
     // Under an opt-in trimmed head the MTP draft keeps its own tables.
     Require(!traits.head_trim_drafts_compact(),
             "Qwen4's draft must keep its tables under the trimmed head");
+    // A trimmed Q8_0 head (UD-Q8_K_XL, opt-in) re-reads through the head's
+    // own GEMV over chosen rows.
+    Require(!traits.head_trim_fused_fallback(),
+            "Qwen4's Q8_0 trim must use the head kernel over chosen rows");
     Require(fork::MtpVerifierRows(traits.max_mtp_draft_tokens()) ==
                 traits.max_mtp_draft_tokens() + 1,
             "Qwen4 verifier width must stay limit + 1");
