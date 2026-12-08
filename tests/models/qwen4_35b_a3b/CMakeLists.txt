@@ -22,3 +22,13 @@ add_test(NAME qwen4_35b_a3b.fork_defaults
 set_tests_properties(qwen4_35b_a3b.fork_defaults PROPERTIES
   LABELS "qwen4_35b_a3b;cpu")
 add_dependencies(qwen4_35b_a3b_tests qwen4_35b_a3b_fork_defaults_test)
+
+# The trimmed head's plan, compact copy runs and fallback references
+# (qwen4exp_engine/head_trim.hpp) on Qwen4's Q6_K and Q8_0 heads.
+add_executable(qwen4_35b_a3b_head_trim_test head_trim_test.cpp)
+target_link_libraries(qwen4_35b_a3b_head_trim_test PRIVATE
+  gufo_qwen_qwen4exp_engine_host)
+add_test(NAME qwen4_35b_a3b.head_trim COMMAND qwen4_35b_a3b_head_trim_test)
+set_tests_properties(qwen4_35b_a3b.head_trim PROPERTIES
+  LABELS "qwen4_35b_a3b;cpu")
+add_dependencies(qwen4_35b_a3b_tests qwen4_35b_a3b_head_trim_test)
