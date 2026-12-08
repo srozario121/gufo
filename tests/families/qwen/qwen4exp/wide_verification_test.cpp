@@ -892,12 +892,13 @@ int Wide16Checks(const Executor& exec) {
                         one_rows.size() * sizeof(float)) == 0;
         const auto next = Argmax(std::span<const float>(one_rows).subspan(
             std::size_t{keep - 1} * vocab, vocab));
+        // Compare positions before any continuation advances a session.
+        const bool same_position = one->position() == reference->position() &&
+                                   one->position() == wide->position();
         const auto continued = continue_from(*one, next);
-        const bool same_state =
-            one->position() == reference->position() &&
-            continued == continue_from(*reference, next) &&
-            one->position() == wide->position() &&
-            continued == continue_from(*wide, next);
+        const bool same_state = same_position &&
+                                continued == continue_from(*reference, next) &&
+                                continued == continue_from(*wide, next);
         std::cout << "wide16 prompt=" << prompt << " rows=" << n
                   << " keep=" << keep << ": logits vs 8-row passes "
                   << (same_rows ? "exact" : "DIFFER") << ", vs ForwardWide "
