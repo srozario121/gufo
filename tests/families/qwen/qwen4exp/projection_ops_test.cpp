@@ -1006,7 +1006,8 @@ void CheckSmallProjection(q::WeightType type, unsigned rows, unsigned cols) {
     }
   }
   for (const unsigned n :
-       {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 16U, 31U, 32U, 33U, tokens}) {
+       {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U,
+        31U, 32U, 33U, tokens}) {
     CheckHip(hipMemset(dy, 0xA5, batch.size() * sizeof(float)),
              "small output poison");
     q::SmallGemm(dw, type, dx, dy, n, rows, cols, nullptr);
@@ -1031,7 +1032,8 @@ void CheckSmallProjection(q::WeightType type, unsigned rows, unsigned cols) {
   CheckHip(hipFree(dw), "small weights free");
 }
 
-void CheckDecodeGrouping(int rows, int cols, int grouped_tokens = 0) {
+void CheckDecodeGrouping(int rows, int cols, int grouped_tokens = 0,
+                         bool gate_fixture = false) {
   const int tokens = grouped_tokens != 0 ? grouped_tokens
                      : rows == 320 && cols == 10240
                          ? 64
@@ -1039,8 +1041,9 @@ void CheckDecodeGrouping(int rows, int cols, int grouped_tokens = 0) {
   const auto w = MakeWeights(rows, cols, 11, false);
   // The large fixtures exercise matrix dispatch. Gated vectors already have
   // independent-weight coverage in the small fixtures.
-  const auto gate =
-      rows <= 320 ? MakeWeights(rows, cols, 17, false) : Q8Weights{};
+  const auto gate = rows <= 320 || gate_fixture
+                        ? MakeWeights(rows, cols, 17, false)
+                        : Q8Weights{};
   std::vector<float> x(tokens * cols);
   std::uint32_t seed = 37;
   for (auto& v : x)
@@ -1085,7 +1088,9 @@ void CheckDecodeGrouping(int rows, int cols, int grouped_tokens = 0) {
     CheckHip(hipMemcpy(scalar.data(), out, scalar.size() * sizeof(float),
                        hipMemcpyDeviceToHost),
              "scalar output");
-    for (int n = 2; n <= (gated ? 8 : tokens); ++n) {
+    // Gated batches of 9..16 rows (one Forward verification of up to 16
+    // rows, item 94) take two waves of the eight-row arithmetic.
+    for (int n = 2; n <= (gated ? std::min(16, tokens) : tokens); ++n) {
       if (grouped_tokens != 0 && n > 32 && n % 32 != 0)
         continue;
       if (rows == 320 && cols == 10240 && n > 32 && n % 8 != 0)
@@ -1323,6 +1328,14 @@ int main() {
     CheckDecodeGrouping(2561, 2560, 64);
     CheckDecodeGrouping(12289, 2560);
     CheckDecodeGrouping(65537, 2560);
+    // The vector projections of a 9..16-row Forward verification (item 94)
+    // that no wider pass took before: the GDN/attention output on the WMMA
+    // decode tile, the shared-expert down projection, ssm_alpha_beta and the
+    // gated shared-expert pair, each against the one-row kernel, row by row.
+    CheckDecodeGrouping(2560, 6144, 16);
+    CheckDecodeGrouping(2560, 640, 16);
+    CheckDecodeGrouping(96, 2560, 16, true);
+    CheckDecodeGrouping(640, 2560, 16, true);
     CheckMtpOutputHead(1.0F);
     // Small activations must retain products below F16's normal range.
     CheckMtpOutputHead(0.0001F);
