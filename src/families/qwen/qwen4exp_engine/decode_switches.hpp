@@ -15,8 +15,9 @@ namespace gufo::models::qwen4exp {
 /// or "0", or for any other model, the executor takes the same path and
 /// queues the same launches as without them.
 ///
-/// GUFO_DISABLE_DECODE_GRAPHS=1: those passes run eagerly every time; none is
-/// captured or replayed. MTP draft-head graphs are unchanged.
+/// GUFO_DISABLE_DECODE_GRAPHS=1: those passes, and 9-16-row Forward
+/// verifications, run eagerly every time; none is captured or replayed. MTP
+/// draft-head graphs are unchanged.
 /// GUFO_DISABLE_DECODE_OVERLAP=1: the 1-8-row shared expert stays on the main
 /// stream (no side-stream fork inside a capture). Create still calibrates the
 /// overlap, so startup runs the same passes; only the chosen layout is forced
