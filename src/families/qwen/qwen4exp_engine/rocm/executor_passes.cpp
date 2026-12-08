@@ -109,7 +109,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                        std::uint32_t n_logits, float* logits, ForwardMode mode,
                        std::string* error_msg,
                        std::span<PrefillCheckpoint* const> checkpoints,
-                       std::span<const std::int32_t> next) const {
+                       std::span<const std::int32_t> next,
+                       std::uint32_t head_mode) const {
   // Only this call's PLE layer, or its first layer hook, may start the
   // prefetch of `next`.
   struct NextHint {
@@ -124,6 +125,12 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     prefetch_next_ = next;
   }
   const bool speculative = mode == ForwardMode::kVerify;
+  // Only a verification chain with several logit rows has rows to discard or
+  // defer, and only when the flag is on.
+  if (!speculative || head_argmax_ == nullptr || n_logits < 2 ||
+      head_mode > kHeadChainLazy)
+    head_mode = kHeadChainInline;
+  head_lazy_ = head_mode == kHeadChainLazy;
   PrefillPhase phase(mode == ForwardMode::kPrefill);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
@@ -180,6 +187,11 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     scratch_rows_ = options_.max_batch;
     UseScratch(wide_s_);
   }
+  // A deferred pass later needs this call's head input and output: those of
+  // the scratch set this pass runs on, which graph replay does not re-read.
+  head_last_x_ = s_.mixed;
+  head_last_out_ = s_.logits;
+  head_last_rows_ = n_logits;
   if (n_logits > n || (n_logits > options_.max_logit_rows && !wide16)) {
     AssignError(error_msg, "requested logit rows exceed the batch or limit");
     return false;
@@ -384,7 +396,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                             (static_cast<std::uint64_t>(speculative) << 32) |
                             (static_cast<std::uint64_t>(sparse) << 33) |
                             (std::uint64_t{logits != nullptr} << 34) |
-                            (std::uint64_t{chain} << 36);
+                            (std::uint64_t{chain} << 36) |
+                            (std::uint64_t{head_mode} << 37);
   // PLE first consumes the disk rows at its injection layer. Queue the
   // preceding layers before waiting, including on captured graph replay.
   // Both pieces use the same stream and arithmetic as the unsplit graph.
@@ -403,8 +416,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   const auto body = [&] {
     return ForwardBody(session, n, n_logits, logits != nullptr, speculative,
                        sparse, start_pos, graph ? graph_pool_grid : pool_grid,
-                       first_layer, c.num_layers, error_msg, checkpoints,
-                       graph);
+                       first_layer, c.num_layers, error_msg, checkpoints, graph,
+                       head_mode);
   };
   // The prefix is already queued. Wait once before the suffix so recording
   // its graph can reuse these pinned rows while the eager pass executes.
@@ -693,7 +706,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            std::uint32_t first_layer, std::uint32_t end_layer,
                            std::string* error_msg,
                            std::span<PrefillCheckpoint* const> checkpoints,
-                           bool embeddings_ready) const {
+                           bool embeddings_ready,
+                           std::uint32_t head_mode) const {
   UseYarn(session);
   const Config& c = config();
   if (first_layer == 0) {
@@ -925,7 +939,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     if (!HcMix(model_->hc_head(),
                s_.res + std::size_t{checkpoint->tokens - 1} * c.HcDim(), false,
                s_.mixed, nullptr, 1, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg) ||
+        !HeadProject(s_.mixed, s_.logits, 1, false, true, error_msg, nullptr,
+                     kRowSiteCheckpoint, 1) ||
         !Check(hipMemcpyAsync(checkpoint->logits.data(), s_.logits,
                               std::size_t{c.vocab_size} * sizeof(float),
                               hipMemcpyDeviceToHost, stream_),
@@ -952,13 +967,39 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     return false;
   }
   if (n_logits > 0) {
+    const bool in_prefill = prefill_phase;
     PrefillPhase head_phase(false);
     // Only the requested tail needs the head's normalization.
     const std::size_t skip = static_cast<std::size_t>(n - n_logits);
     const DeviceMixer& head = model_->hc_head();
+    HeadChains chains;
+    if (head_mode != kHeadChainInline) {
+      chains.count = 1;
+      chains.first[0] = 0;
+      chains.rows[0] = n_logits;
+      chains.mode[0] = head_mode;
+      // Row j of the logits is the input token skip + j; the next token is
+      // the draft it is judged against.
+      chains.tokens = s_.tokens + skip;
+    }
+    // Without the trimmed head (every model unless it turns the trim on)
+    // HeadProject is the Dense call it replaces.
     if (!HcMix(head, s_.res + skip * c.HcDim(), false, s_.mixed, nullptr,
                n_logits, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, n_logits, error_msg)) {
+        !HeadProject(s_.mixed, s_.logits, n_logits, false, true, error_msg,
+                     &chains,
+                     in_prefill    ? kRowSitePrefill
+                     : speculative ? kRowSiteVerify
+                                   : kRowSiteDecodeOne,
+                     1)) {
+      return false;
+    }
+    if (head_mode == kHeadChainLazy && download_logits &&
+        !Check(hipMemcpyAsync(
+                   head_defer_host_, head_defer_,
+                   static_cast<std::size_t>(n_logits) * sizeof(std::int32_t),
+                   hipMemcpyDeviceToHost, stream_),
+               "deferred head flags download", error_msg)) {
       return false;
     }
     // Wider verifications download in pieces after the pass (Forward).

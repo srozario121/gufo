@@ -642,10 +642,19 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                                                  items[i].output.draft_subset)
                   ? a++
                   : b++;
+  // Under the trimmed head no row is a draft-subset row (the two exclude each
+  // other), and the draft reads the compact rows: its candidates and argmax
+  // run over the scored rows and the winners map back to token IDs. Without
+  // it (every model unless it turns the trim on) this is upstream's path.
+  const auto* trim = subset_rows == 0 ? model_->head_trim() : nullptr;
   const auto rows_of = [&](std::uint32_t i) {
-    return static_cast<std::uint32_t>(slot[i] < subset_rows ? kSmall : vocab);
+    return static_cast<std::uint32_t>(trim != nullptr         ? trim->scored
+                                      : slot[i] < subset_rows ? kSmall
+                                                              : vocab);
   };
   const auto logits_of = [&](std::uint32_t i) {
+    if (trim != nullptr)
+      return head_compact_ + std::size_t{slot[i]} * trim->head.rows;
     return slot[i] < subset_rows ? batch_logits_ + slot[i] * kSmall
                                  : batch_logits_ + subset_rows * kSmall +
                                        (slot[i] - subset_rows) * vocab;
@@ -687,18 +696,30 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                         speculative::kDraftVocabExtraRows, stream_);
       }
     }
-    if (subset_rows != n &&
-        !DenseBatch(full_head,
-                    base.mixed + std::size_t{subset_rows} * full_head.cols,
-                    batch_logits_ + std::size_t{subset_rows} * kSmall,
-                    n - subset_rows, error))
+    if (trim != nullptr) {
+      if (!DenseBatch(trim->head, base.mixed, head_compact_, n, error))
+        return false;
+    } else if (subset_rows != n &&
+               !DenseBatch(full_head,
+                           base.mixed + std::size_t{subset_rows} * full_head.cols,
+                           batch_logits_ + std::size_t{subset_rows} * kSmall,
+                           n - subset_rows, error)) {
       return false;
+    }
     for (std::uint32_t i = 0; i < n; ++i) {
       if (!items[i].session->CheckCancellation(nullptr))
         continue;
       const auto rows = rows_of(i);
-      const std::int32_t* table =
-          slot[i] < subset_rows ? items[i].session->mtp_.draft_ids : nullptr;
+      const std::int32_t* table = trim != nullptr ? trim->ids
+                                  : slot[i] < subset_rows
+                                      ? items[i].session->mtp_.draft_ids
+                                      : nullptr;
+      const auto remap_from =
+          trim != nullptr ? 0U : static_cast<std::uint32_t>(prefix);
+      // The table's length bounds the remap: the compact ID table under the
+      // trimmed head, otherwise the request's draft table.
+      const std::uint32_t remap_rows =
+          trim != nullptr ? trim->scored : speculative::kDraftVocabExtraRows;
       const auto count = std::min<std::size_t>(rows, kMtpCandidates);
       if (items[i].output.candidates == nullptr) {
         // The token and its confidence (float bits) land in ids[0..1].
@@ -706,8 +727,7 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
         ArgmaxConfidence(logits_of(i), s_.mtp_token, rows, stream_);
         if (table != nullptr)
           RemapDraftIds(reinterpret_cast<std::uint32_t*>(s_.mtp_token), 1,
-                        static_cast<std::uint32_t>(prefix), table,
-                        speculative::kDraftVocabExtraRows, stream_);
+                        remap_from, table, remap_rows, stream_);
         if (!Check(hipMemcpyAsync(batch_candidates_host_[i].ids.data(),
                                   s_.mtp_token, 2 * sizeof(std::int32_t),
                                   hipMemcpyDeviceToHost, stream_),
@@ -718,9 +738,8 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
       MtpTopCandidates(logits_of(i), s_.mtp_ids, s_.mtp_scratch_ids,
                        s_.mtp_scores, rows, stream_);
       if (table != nullptr)
-        RemapDraftIds(s_.mtp_ids, static_cast<std::uint32_t>(count),
-                      static_cast<std::uint32_t>(prefix), table,
-                      speculative::kDraftVocabExtraRows, stream_);
+        RemapDraftIds(s_.mtp_ids, static_cast<std::uint32_t>(count), remap_from,
+                      table, remap_rows, stream_);
       if (!Check(hipMemcpyAsync(batch_candidates_host_ + i, s_.mtp_ids,
                                 offsetof(MtpCandidateLogits, logits) +
                                     count * sizeof(float),
@@ -980,6 +999,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                 std::string* error) const {
   selected_logits_ = nullptr;
   wide_rows_ = 0;
+  head_lazy_ = false;
   DropReadyQ8();
   const Config& c = config();
   if (items.empty() || items.size() > kBatchSessions ||
@@ -1482,9 +1502,30 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       }
     }
     UseScratch(base);
+    HeadChains chains;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      if (!items[i].speculative || items[i].head_mode == kHeadChainInline ||
+          items[i].head_mode > kHeadChainLazy || items[i].tokens.size() < 2 ||
+          items[i].session->Cancelled())
+        continue;
+      chains.first[chains.count] = offsets[i];
+      chains.rows[chains.count] =
+          static_cast<std::uint32_t>(items[i].tokens.size());
+      chains.mode[chains.count] = items[i].head_mode;
+      ++chains.count;
+    }
+    chains.tokens = base.tokens;
+    head_lazy_ = false;
+    for (std::uint32_t b = 0; b < chains.count; ++b)
+      head_lazy_ = head_lazy_ || chains.mode[b] == kHeadChainLazy;
+    head_last_x_ = base.mixed;
+    head_last_out_ = batch_logits_;
+    head_last_rows_ = rows;
     return HcMixBatch(model_->hc_head(), base.res, false, base.mixed, nullptr,
                       rows, error) &&
-           DenseBatch(model_->output(), base.mixed, batch_logits_, rows, error);
+           HeadProject(base.mixed, batch_logits_, rows, true, true, error,
+                       &chains, kRowSiteDecodeBatch,
+                       static_cast<std::uint32_t>(items.size()));
   };
   bool ok = false;
   try {
@@ -1533,6 +1574,13 @@ bool Executor::SelectBatchLogits(std::uint32_t offset, std::uint32_t rows,
   selected_logits_ = batch_logits_ + static_cast<std::size_t>(offset) * vocab;
   // The pinned staging buffer holds max_logit_rows rows; a wide
   // verification's rows download through it in pieces.
+  // The rows whose full-head read was deferred (lazy chains) come with them.
+  if (logits != nullptr && head_defer_host_ != nullptr &&
+      !Check(hipMemcpyAsync(head_defer_host_, head_defer_,
+                            std::size_t{batch_rows_} * sizeof(std::int32_t),
+                            hipMemcpyDeviceToHost, stream_),
+             error))
+    return false;
   for (std::uint32_t first = 0; logits != nullptr && first < rows;
        first += options_.max_logit_rows) {
     const std::size_t count =

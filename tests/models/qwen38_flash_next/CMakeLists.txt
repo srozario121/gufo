@@ -36,6 +36,9 @@ add_qwen38_flash_next_test(mtp_sampling
 # (tests/families/qwen/qwen4exp/upstream_mtp_policy.hpp).
 add_qwen38_flash_next_test(mtp_depth
   "gufo_qwen38_flash_next;gufo_qwen_qwen4exp_engine_host" "cpu")
+# The trimmed head's plan and fallback rules (head_trim.hpp).
+add_qwen38_flash_next_test(head_trim
+  "gufo_qwen38_flash_next;gufo_qwen_qwen4exp_engine_host" "cpu")
 # GUFO_DISABLE_DECODE_* parsing and the startup line (decode_switches.hpp).
 add_qwen38_flash_next_test(decode_switches gufo_qwen_qwen4exp_engine_host "cpu")
 

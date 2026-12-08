@@ -252,17 +252,22 @@ std::shared_ptr<Model> Model::Load(
          !m->device_->UseDraftSource(rocm::FromTensor(head), error_msg)))
       return nullptr;
   }
+  if (!options.head_trim_set_path.empty()) {
+    if (!m->LoadHeadTrim(options, error_msg))
+      return nullptr;
+  }
   // Upstream's Q4_K draft prefix (#1209) is built by SetDraftVocab for
   // whichever prefix the run-time plan chooses. Only a model whose options
   // declare --mtp-draft-vocab-prefix/-set (Flash-Next) sets a plan; without
-  // one, upstream's path is unchanged.
-  const bool draft_plan =
-      m->mtp_weights_ && (options.draft_vocab_prefix != 0 ||
-                          !options.draft_vocab_set_path.empty());
+  // one, upstream's path is unchanged. The trimmed head excludes both.
+  const bool draft_plan = m->mtp_weights_ && !m->head_trimmed_ &&
+                          (options.draft_vocab_prefix != 0 ||
+                           !options.draft_vocab_set_path.empty());
   if (draft_plan) {
     if (!m->LoadDraftPlan(options, error_msg))
       return nullptr;
   } else if ((m->mtp_weights_ || !options.dflash_model_path.empty()) &&
+             !m->head_trimmed_ &&
              m->device_->output().rows > m->draft_prefix_) {
     std::vector<std::int32_t> specials;
     for (std::uint32_t id = m->draft_prefix_; id < m->device_->output().rows;
@@ -483,6 +488,69 @@ std::size_t Model::ExpandedQ8_0Tensors() const noexcept {
     count += qwen4exp::ExpandedQ8_0Tensors(layer);
   }
   return count;
+}
+
+bool Model::LoadHeadTrim(const ModelOptions& options, std::string* error_msg) {
+  if (options.draft_vocab_prefix != 0 ||
+      !options.draft_vocab_set_path.empty()) {
+    AssignError(error_msg,
+                "the trimmed head and the draft vocabulary options exclude "
+                "each other: the draft reads the trimmed head's rows");
+    return false;
+  }
+  const std::uint32_t vocab = device_->output().rows;
+  std::ifstream in(options.head_trim_set_path, std::ios::binary);
+  std::ostringstream text;
+  text << in.rdbuf();
+  if (!in.is_open() || in.bad()) {
+    AssignError(error_msg, "cannot read the trimmed head set file");
+    return false;
+  }
+  std::string parse_error;
+  auto ids = speculative::ParseTokenIdList(text.str(), vocab, &parse_error);
+  if (!ids) {
+    AssignError(error_msg, "trimmed head set: " + parse_error);
+    return false;
+  }
+  std::vector<std::int32_t> special;
+  for (std::uint32_t id = 0; id < vocab; ++id)
+    if (tokenizer_->IsSpecialToken(id) ||
+        tokenizer_->IsStopToken(static_cast<tokenization::TokenId>(id)))
+      special.push_back(static_cast<std::int32_t>(id));
+  const auto plan = PlanHeadTrim(vocab, *ids, special);
+  if (!device_->SetHeadTrim(plan.ids, plan.inverse, plan.padded_rows,
+                            options.head_trim_threshold, error_msg))
+    return false;
+  device_->SetHeadTrimTiming(options.head_trim_timing);
+  device_->SetHeadTrimCounters(options.head_trim_counters);
+  device_->SetHeadTrimRowLog(options.head_trim_rowlog);
+  head_count_once_ = options.head_trim_count_once;
+  device_->SetHeadTrimDiscardAware(options.head_trim_discard_aware);
+  if (!device_->SetHeadTrimTier2(options.head_trim_tier2_rows,
+                                 options.head_trim_tier2_threshold, plan.ids,
+                                 error_msg) ||
+      !device_->SetHeadTrimSkipScored(options.head_trim_skip_scored,
+                                      plan.inverse, error_msg))
+    return false;
+  head_trimmed_ = true;
+  std::cerr << "[head-trim] set_ids=" << plan.from_set
+            << " special_added=" << plan.added_special
+            << " rows=" << plan.ids.size() << " padded=" << plan.padded_rows
+            << " of=" << vocab
+            << " fallback_threshold=" << options.head_trim_threshold
+            << " timing=" << (options.head_trim_timing ? 1 : 0)
+            << " counters=" << (options.head_trim_counters ? 1 : 0)
+            << " discard_aware=" << (HeadDiscardAware() ? 1 : 0)
+            << " skip_scored=" << (options.head_trim_skip_scored ? 1 : 0)
+            << " rowlog=" << (options.head_trim_rowlog ? 1 : 0)
+            << " count_once=" << (options.head_trim_count_once ? 1 : 0)
+            << " tier2_rows=" << options.head_trim_tier2_rows
+            << " tier2_threshold="
+            << (device_->head_trim()->tier2_rows != 0
+                    ? device_->head_trim()->tier2_threshold
+                    : 0.0F)
+            << '\n';
+  return true;
 }
 
 bool Model::LoadDraftPlan(const ModelOptions& options, std::string* error_msg) {
@@ -938,6 +1006,24 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   return true;
 }
 
+bool Model::HeadDiscardAware() const noexcept {
+  return head_trimmed_ && device_->head_trim() != nullptr &&
+         device_->head_trim()->discard_aware;
+}
+
+const Session::SpeculativeStats& Session::Statistics() const noexcept {
+  if (model_->head_trimmed_) {
+    const auto head = model_->executor_->HeadStatistics();
+    stats_.head_rows = head.rows;
+    stats_.head_fallbacks = head.fallbacks;
+    stats_.head_full_reads = head.full_reads;
+    stats_.head_timing = model_->executor_->HeadTimingStatistics();
+    stats_.head_counters = model_->executor_->HeadCounterStatistics();
+    stats_.head_rowlog = model_->executor_->HeadRowLogStatistics();
+  }
+  return stats_;
+}
+
 SessionSnapshot::SessionSnapshot(std::uint64_t size)
     : data_(new std::uint8_t[size]), size_(size) {
   // Leave append-only sections untouched: a warm checkpoint borrows those
@@ -1347,6 +1433,8 @@ struct Session::PendingDecode {
   bool sampled{false};
   bool gpu_greedy{false};
   bool gpu_verification{false};
+  /// rocm::kHeadChain*: how the trimmed head treats this chain's flagged rows.
+  std::uint32_t head_mode{rocm::kHeadChainInline};
   std::size_t width{0};
   /// The chain stops after a proposal below its gate (GateStops).
   bool gated{false};
@@ -1878,6 +1966,17 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->sampled = sampled;
   pending->gpu_greedy = gpu_greedy;
   pending->gpu_verification = gpu_verification;
+  // Discard-aware flagging. A greedy chain judged on the raw argmax may drop
+  // the flags after the first unflagged rejection only if nothing else
+  // changes which token a row selects: no penalties, bias, grammar or
+  // reasoning budget (can_use_unmodified_argmax). Any other chain verifies on
+  // the host and reads a flagged row when the loop reaches it.
+  if (model_->HeadDiscardAware())
+    pending->head_mode = gpu_verification
+                             ? (sampler.config().can_use_unmodified_argmax()
+                                    ? rocm::kHeadChainDiscard
+                                    : rocm::kHeadChainInline)
+                             : rocm::kHeadChainLazy;
   if (!gpu_verification &&
       verify_logits_.size() < exec.max_speculative() * model_->VocabSize()) {
     verify_logits_.resize(exec.max_speculative() * model_->VocabSize());
@@ -2071,6 +2170,16 @@ bool Session::FinishDecode(const DecodeRequest& request,
       return false;
     }
   }
+  // Lazy chains (discard-aware flagging): the rows flagged for the full head
+  // were left at their scored-rows values. When the loop reaches a flagged
+  // row, one pass reads the full head for that row and every flagged row after
+  // it, so a chain cut short never pays for the rows it did not reach. Each
+  // row gets the bits an eager pass would have given it.
+  const auto ensure_row = [&](std::uint32_t row) {
+    return pending.head_mode != rocm::kHeadChainLazy ||
+           exec.ResolveDeferredHeadRows(row, k, verify_logits_.data(),
+                                        error_msg);
+  };
   if (sampled) {
     // Target rows are evaluated with the draft prefix accepted on a copy.
     auto walk = sampler;
@@ -2078,6 +2187,10 @@ bool Session::FinishDecode(const DecodeRequest& request,
         [&](std::size_t i) -> std::optional<sampling::SamplingDistribution> {
       if (i > 0)
         walk.Accept(static_cast<sampling::TokenId>(chain[i]));
+      // Lazy chains resolve a deferred row (and those after it) before the
+      // block verification reads it.
+      if (!ensure_row(static_cast<std::uint32_t>(i)))
+        return std::nullopt;
       if (gpu_verification && !cpu_rows) {
         auto compact =
             walk.TryDistributionFromCandidates(candidates[i], kMtpCandidates);
@@ -2146,6 +2259,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
       ++keep;
       continue;
     }
+    if (!ensure_row(keep - 1))
+      return false;
     const auto decision = VerifyDraft(std::span<const float>(verify_logits_)
                                           .subspan((keep - 1) * vocab, vocab),
                                       chain[keep], sampler, is_stop);
@@ -2161,9 +2276,16 @@ bool Session::FinishDecode(const DecodeRequest& request,
     }
     ++keep;
   }
+  if ((!gpu_verification || cpu_rows) && !ensure_row(keep - 1))
+    return false;
   if (sampler.config().logprobs) {
     const auto rows = keep - 1 + (stop_token ? 1 : 0);
     std::vector<float> raw(rows * vocab);
+    // Lazy chains: a deferred row must get its full-head pass before its
+    // logprobs are read from the device.
+    for (std::uint32_t i = 0; i < rows; ++i)
+      if (!ensure_row(i))
+        return false;
     if (rows && !exec.ReadVerificationRows(0, raw, error_msg))
       return false;
     for (std::uint32_t i = 1; i < keep; ++i)
@@ -2176,6 +2298,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
           *stop_token, sampler.config().logprobs);
   }
   D2Commit(false, base, keep, pending.batch_offset);
+  // Counters only: which flagged rows of this round were never used.
+  exec.RecordHeadChain(k, keep);
   if (!exec.Rollback(
           *session_, keep, error_msg,
           gpu_verification && !cpu_rows ? logits_.data() : nullptr)) {
@@ -2333,7 +2457,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
                  *session_, pending.chain, pending.chain.size(), logits,
                  pending.speculative ? rocm::Executor::ForwardMode::kVerify
                                      : rocm::Executor::ForwardMode::kDecode,
-                 error_msg)) {
+                 error_msg, {}, {}, pending.head_mode)) {
     return false;
   }
   const bool ok = FinishDecode(request, pending, error_msg);
@@ -2629,7 +2753,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     const auto& r = requests[i];
     if (!r.session->session_->Cancelled() && !pending[i].chain.empty()) {
       items.push_back({r.session->session_.get(), pending[i].chain,
-                       pending[i].speculative});
+                       pending[i].speculative, pending[i].head_mode});
     }
   }
   if (requests.front().session->D2Enabled())

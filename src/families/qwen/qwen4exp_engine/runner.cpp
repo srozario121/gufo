@@ -51,6 +51,57 @@ using namespace gufo::ext;
 using Qwen4expModel = models::qwen4exp::Model;
 using Qwen4expSession = models::qwen4exp::Session;
 
+/// The trimmed head's counters (head_trim.hpp) over one decode step, as
+/// TextDecodeStep::counters. The counters are the model's, so a batched step
+/// covers every request of the batch: `head` reports the head statistics
+/// (each request of a batch does, unless --vocab-trim-count-once leaves them
+/// to the first), `rowlog` the row log (only the first request of a batch).
+/// Nothing without a trimmed head.
+void AddHeadTrimCounters(const Qwen4expModel& model,
+                         const Qwen4expSession::SpeculativeStats& before,
+                         const Qwen4expSession::SpeculativeStats& after,
+                         TextDecodeStep* step, bool head = true,
+                         bool rowlog = true) {
+  if (!model.HeadTrimmed())
+    return;
+  // --vocab-trim-rowlog: head calls by call site.
+  if (rowlog)
+    if (const auto log = after.head_rowlog.Since(before.head_rowlog); log.Any())
+      log.ForEachField([&](const char* name, double value) {
+        step->counters.push_back(
+            {.name = std::string("head_trim_rowhist_") + name, .value = value});
+      });
+  if (!head)
+    return;
+  const auto rows = static_cast<double>(after.head_rows - before.head_rows);
+  const auto fallbacks =
+      static_cast<double>(after.head_fallbacks - before.head_fallbacks);
+  step->counters.push_back({.name = "head_trim_rows", .value = rows});
+  step->counters.push_back({.name = "head_trim_fallbacks", .value = fallbacks});
+  step->counters.push_back(
+      {.name = "head_trim_full_reads",
+       .value = static_cast<double>(after.head_full_reads -
+                                    before.head_full_reads)});
+  step->counters.push_back({.name = "head_trim_fallback_rate",
+                            .value = fallbacks,
+                            .rate_of = "head_trim_rows"});
+  // --vocab-trim-timing: device time per phase (microseconds) and call counts.
+  if (const auto timing = after.head_timing.Since(before.head_timing);
+      timing.calls > 0)
+    timing.ForEachField([&](const char* name, double value) {
+      step->counters.push_back(
+          {.name = std::string("head_trim_t_") + name, .value = value});
+    });
+  // --vocab-trim-counters: what the fallback bought.
+  if (const auto counters = after.head_counters.Since(before.head_counters);
+      counters.flagged > 0 || counters.chains > 0)
+    counters.ForEachField([&](const char* name, double value) {
+      step->counters.push_back(
+          {.name = std::string("head_trim_ctr_") + name, .value = value});
+    });
+}
+
+
 /// The drafter's and the verifier's host wall time over one decode step
 /// (SpeculativeStats::draft_ns, verify_ns) and the drafter's name, for the
 /// request's completed log line, when the model reports drafter timing
@@ -737,6 +788,7 @@ public:
     step.lookup_tokens = stats_after.lookup - stats_before.lookup;
     step.lookup_accepted_tokens =
         stats_after.lookup_accepted - stats_before.lookup_accepted;
+    AddHeadTrimCounters(*model_, stats_before, stats_after, &step);
     AddStepDrafterTiming(*model_, qfn.session(), stats_before, stats_after,
                          &step);
     return step;
@@ -804,6 +856,7 @@ public:
         results.begin(), results.end(),
         [](const auto& result) { return !result.tokens.empty(); }));
     std::vector<TextDecodeStep> steps(count);
+    bool head_reported = false;
     for (std::size_t i = 0; i < count; ++i) {
       if (!outcomes[i].completed) {
         steps[i].failure = std::make_exception_ptr(std::runtime_error(
@@ -831,6 +884,16 @@ public:
       step.lookup_tokens = stats.lookup - before[i].lookup;
       step.lookup_accepted_tokens =
           stats.lookup_accepted - before[i].lookup_accepted;
+      // The head statistics are the model's: every request of the batch would
+      // report the whole step's. --vocab-trim-count-once gives them to the
+      // first request that decoded (the row log always does, so its sum is
+      // exact).
+      const bool first_report = !head_reported && !results[i].tokens.empty();
+      if (first_report)
+        head_reported = true;
+      AddHeadTrimCounters(*model_, before[i], stats, &step,
+                          first_report || !model_->HeadCountOnce(),
+                          first_report);
       AddStepDrafterTiming(*model_, state.session(), before[i], stats, &step);
     }
     return steps;
@@ -904,6 +967,79 @@ using Fingerprints = Qwen4expCacheIdentities;
 /// --mtp-draft-vocab-prefix and --mtp-draft-vocab-set, which only models
 /// that declare them in their extension.json accept (Flash-Next); absent,
 /// the model options keep upstream's draft head.
+/// The --vocab-trim-* options, which only models that declare them in their
+/// extension.json accept (Flash-Next); absent, the head is upstream's full
+/// head.
+bool ApplyHeadTrimOptions(const ext::ParsedOptions& given, bool use_mtp,
+                          ModelOptions* model_options, std::string* error) {
+  const auto* set = ext::FindOption<std::string>(given, "--vocab-trim-set");
+  const auto* threshold =
+      ext::FindOption<double>(given, "--vocab-trim-fallback-threshold");
+  const bool draft_vocab =
+      ext::FindOption<std::int64_t>(given, "--mtp-draft-vocab-prefix") !=
+          nullptr ||
+      ext::FindOption<std::string>(given, "--mtp-draft-vocab-set") != nullptr;
+  if ((threshold != nullptr && !(*threshold >= 0.0 && *threshold <= 1.0)) ||
+      (set != nullptr && (!use_mtp || draft_vocab))) {
+    if (error)
+      *error =
+          "--vocab-trim-set needs --speculative mtp and excludes "
+          "--mtp-draft-vocab-prefix and --mtp-draft-vocab-set; "
+          "--vocab-trim-fallback-threshold is in [0, 1]";
+    return false;
+  }
+  if (set != nullptr)
+    model_options->head_trim_set_path = *set;
+  if (threshold != nullptr)
+    model_options->head_trim_threshold = static_cast<float>(*threshold);
+  const auto flag = [&](std::string_view name) {
+    const auto* value = ext::FindOption<bool>(given, name);
+    return value != nullptr && *value;
+  };
+  model_options->head_trim_timing = flag("--vocab-trim-timing");
+  model_options->head_trim_counters = flag("--vocab-trim-counters");
+  model_options->head_trim_discard_aware = flag("--vocab-trim-discard-aware");
+  model_options->head_trim_skip_scored =
+      flag("--vocab-trim-fallback-skip-scored");
+  model_options->head_trim_rowlog = flag("--vocab-trim-rowlog");
+  model_options->head_trim_count_once = flag("--vocab-trim-count-once");
+  const auto* tier2 =
+      ext::FindOption<std::int64_t>(given, "--vocab-trim-tier2");
+  const auto* tier2_threshold =
+      ext::FindOption<double>(given, "--vocab-trim-tier2-threshold");
+  const bool tier2_on = tier2 != nullptr && *tier2 != 0;
+  const bool trim_ready =
+      set != nullptr && model_options->head_trim_threshold > 0.0F;
+  if ((set == nullptr &&
+       (model_options->head_trim_timing || model_options->head_trim_counters ||
+        model_options->head_trim_rowlog ||
+        model_options->head_trim_count_once)) ||
+      ((model_options->head_trim_discard_aware ||
+        model_options->head_trim_skip_scored) &&
+       !trim_ready) ||
+      (tier2 != nullptr &&
+       (*tier2 < 0 || *tier2 > 0x7fffffff || (tier2_on && !trim_ready))) ||
+      (tier2_threshold != nullptr &&
+       (!tier2_on || !(*tier2_threshold >= 0.0 && *tier2_threshold <= 1.0)))) {
+    if (error)
+      *error =
+          "--vocab-trim-timing, --vocab-trim-counters, --vocab-trim-rowlog "
+          "and --vocab-trim-count-once need --vocab-trim-set; "
+          "--vocab-trim-discard-aware, "
+          "--vocab-trim-tier2 and --vocab-trim-fallback-skip-scored need it "
+          "and a fallback threshold above 0; "
+          "--vocab-trim-tier2-threshold needs --vocab-trim-tier2 and is in "
+          "[0, 1]";
+    return false;
+  }
+  if (tier2_on)
+    model_options->head_trim_tier2_rows = static_cast<std::uint32_t>(*tier2);
+  if (tier2_threshold != nullptr)
+    model_options->head_trim_tier2_threshold =
+        static_cast<float>(*tier2_threshold);
+  return true;
+}
+
 bool ApplyDraftVocabOptions(const ext::ParsedOptions& given, bool use_mtp,
                             ModelOptions* model_options, std::string* error) {
   const auto* prefix =
@@ -1001,7 +1137,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     model_options.max_draft_tokens = options.speculative.max_draft_tokens;
   // Before the weights load, as the serve flags' own validation is.
   if (!ApplyDraftVocabOptions(options.provider_options, use_mtp, &model_options,
-                              error))
+                              error) ||
+      !ApplyHeadTrimOptions(options.provider_options, use_mtp, &model_options,
+                            error))
     return nullptr;
   std::string load_error;
   auto model = Model::Load(options.model_path, model_options, std::move(stages),

@@ -18,6 +18,7 @@
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/families/qwen/qwen4exp_engine/dflash2.hpp"
 #include "src/families/qwen/qwen4exp_engine/dflash2_policy.hpp"
+#include "src/families/qwen/qwen4exp_engine/head_trim.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_policy.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
@@ -86,6 +87,39 @@ struct ModelOptions {
   /// Optional token-ID list (one decimal ID per line) added to every
   /// session's draft table above the prefix. Empty adds none.
   std::string draft_vocab_set_path;
+  /// Token-ID list (one decimal ID per line) the target output head scores
+  /// (head_trim.hpp); the special and stop tokens are always added. Empty
+  /// keeps the full head. Excludes the draft-vocabulary options: the draft
+  /// reads the same compact rows.
+  std::string head_trim_set_path;
+  /// Top probability over the scored rows below which a position re-runs the
+  /// full head; 0 never does.
+  float head_trim_threshold = kHeadTrimDefaultThreshold;
+  /// Time the trimmed head's phases on the device (--vocab-trim-timing).
+  bool head_trim_timing = false;
+  /// Count what the fallback buys (--vocab-trim-counters); measurement only.
+  bool head_trim_counters = false;
+  /// Do not pay a full-head read for rows a verification chain cannot use
+  /// (--vocab-trim-discard-aware): greedy chains drop the flags after the
+  /// first unflagged rejected draft, sampled chains read a flagged row only
+  /// when the verification loop reaches it. Output unchanged.
+  bool head_trim_discard_aware = false;
+  /// A flagged row is first re-scored over the first N token ids
+  /// (--vocab-trim-tier2; 0 = off) and goes on to the full matrix only if its
+  /// top probability over those and the scored set is under the tier's
+  /// threshold (--vocab-trim-tier2-threshold; negative = the fallback's).
+  std::uint32_t head_trim_tier2_rows = 0;
+  float head_trim_tier2_threshold = -1.0F;
+  /// The full pass reads only the rows the compact set does not hold and keeps
+  /// the compact values for the rest (--vocab-trim-fallback-skip-scored).
+  bool head_trim_skip_scored = false;
+  /// Log the rows of every head call by call site (--vocab-trim-rowlog);
+  /// measurement only.
+  bool head_trim_rowlog = false;
+  /// A batched decode step's head statistics are reported once, to the first
+  /// request of the batch, instead of to every request
+  /// (--vocab-trim-count-once); accounting only.
+  bool head_trim_count_once = false;
 };
 
 class Session;
@@ -162,6 +196,12 @@ public:
   /// as Q8_0 (see `ExpandedQ8_0Tensors`). The official MTP sidecar ships its
   /// inject as Q8_0, so the draft block is not counted.
   [[nodiscard]] std::size_t ExpandedQ8_0Tensors() const noexcept;
+  /// The target head scores a token subset (ModelOptions::head_trim_set_path).
+  [[nodiscard]] bool HeadTrimmed() const noexcept { return head_trimmed_; }
+  /// The trimmed head defers or drops fallback reads of unusable chain rows.
+  [[nodiscard]] bool HeadDiscardAware() const noexcept;
+  /// Batched steps report the model-wide head statistics to one request.
+  [[nodiscard]] bool HeadCountOnce() const noexcept { return head_count_once_; }
   [[nodiscard]] std::uint32_t DecodeConcurrency() const noexcept {
     return options_.decode_concurrency;
   }
@@ -222,6 +262,8 @@ private:
   std::unique_ptr<rocm::Executor> executor_;
   std::shared_ptr<qwen::vision::Encoder> vision_;
   MtpBatchController batch_policy_;
+  bool head_trimmed_{false};
+  bool head_count_once_{false};
   /// MTP drafts may use the small head (draft_vocab.hpp).
   bool draft_subset_{false};
   /// Static rows at the start of every session's draft table: the special
@@ -238,6 +280,9 @@ private:
   speculative::DraftVocabPlan draft_plan_;
   /// Prefix and static rows: always in the small head.
   [[nodiscard]] bool InDraftSubset(std::int32_t token) const;
+  /// Sets the trimmed target head from ModelOptions::head_trim_set_path.
+  [[nodiscard]] bool LoadHeadTrim(const ModelOptions& options,
+                                  std::string* error_msg);
   /// Sets the small head from ModelOptions::draft_vocab_prefix and
   /// draft_vocab_set_path (draft_plan_).
   [[nodiscard]] bool LoadDraftPlan(const ModelOptions& options,
@@ -364,10 +409,22 @@ public:
     /// report drafter timing (ModelTraits::reports_drafter_timing) logs them.
     std::uint64_t draft_ns{0};
     std::uint64_t verify_ns{0};
+    /// Trimmed head (head_trim.hpp), counted for the whole model since it
+    /// loaded and read afresh by every Statistics() call: target rows scored,
+    /// rows re-run on the full head, full-head passes. Take differences.
+    std::uint64_t head_rows{0};
+    std::uint64_t head_fallbacks{0};
+    std::uint64_t head_full_reads{0};
+    /// Device-side phase timing of the trimmed head, when timing is on.
+    HeadTimingStats head_timing{};
+    /// Fallback measurement counters, when counters are on.
+    HeadCounterStats head_counters{};
+    /// Row log of the head calls, when --vocab-trim-rowlog is on.
+    HeadRowLogStats head_rowlog{};
   };
-  [[nodiscard]] const SpeculativeStats& Statistics() const noexcept {
-    return stats_;
-  }
+  /// Without the trimmed head, the session's own counts; with it, also the
+  /// model-wide head statistics, read afresh (waits for the stream).
+  [[nodiscard]] const SpeculativeStats& Statistics() const noexcept;
   /// The drafter of this session's speculative cycles: "dflash2", "mtp", or
   /// null without one.
   [[nodiscard]] const char* DrafterName() const noexcept {
@@ -497,7 +554,7 @@ private:
   /// per copy). Below one half, a new copy source must match as long as a
   /// sampled one before it replaces the drafter's proposal.
   float copy_trust_{1.0F};
-  SpeculativeStats stats_;
+  mutable SpeculativeStats stats_;
   std::shared_ptr<const qwen::vision::Prompt> image_prompt_;
   [[nodiscard]] std::span<const std::uint8_t> ImageIdentity(
       std::size_t token_count) const;

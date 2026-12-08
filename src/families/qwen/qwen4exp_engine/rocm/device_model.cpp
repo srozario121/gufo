@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/families/qwen/qwen4exp_engine/head_trim.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
 #include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
@@ -1003,6 +1004,126 @@ bool DeviceModel::UseDraftSource(const DeviceTensor& head,
   }
   draft_source_ = head;
   draft_source_bytes_ = row_bytes * head.rows;
+  return true;
+}
+
+bool DeviceModel::SetHeadTrim(std::span<const std::int32_t> ids,
+                              std::span<const std::int32_t> inverse,
+                              std::uint32_t padded_rows, float threshold,
+                              std::string* error_msg) {
+  const auto fail = [&](const std::string& message) {
+    if (error_msg != nullptr)
+      *error_msg = message;
+    return false;
+  };
+  if (output_.empty() || output_.rows == 0 || output_.format_state != nullptr ||
+      output_.type != core::GgmlType::kQ8_0 ||
+      output_bytes_ % output_.rows != 0)
+    return fail("the trimmed head needs a row-addressable Q8_0 output head");
+  if (ids.empty() || ids.size() > padded_rows || padded_rows >= output_.rows ||
+      inverse.size() != output_.rows)
+    return fail("the trimmed head must leave rows out");
+  if (!std::isfinite(threshold) || threshold < 0.0F || threshold > 1.0F)
+    return fail("the trimmed head's fallback threshold must be in [0, 1]");
+  const std::size_t row_bytes = output_bytes_ / output_.rows;
+  const std::size_t head_bytes = std::size_t{padded_rows} * row_bytes;
+  void* head = nullptr;
+  void* id_map = nullptr;
+  void* inverse_map = nullptr;
+  const auto release = [&] {
+    (void)hipFree(head);
+    (void)hipFree(id_map);
+    (void)hipFree(inverse_map);
+  };
+  if (hip::AllocateDevice(&head, head_bytes + kTailMargin) != hipSuccess ||
+      hipMalloc(&id_map, ids.size_bytes()) != hipSuccess ||
+      hipMalloc(&inverse_map, inverse.size_bytes()) != hipSuccess) {
+    release();
+    return fail("trimmed head: device allocation failed");
+  }
+  // Padding rows and the tail stay zero; the confidence kernel never reads
+  // them and the expansion never maps a token to them.
+  if (hipMemset(head, 0, head_bytes + kTailMargin) != hipSuccess ||
+      hipMemcpy(id_map, ids.data(), ids.size_bytes(), hipMemcpyHostToDevice) !=
+          hipSuccess ||
+      hipMemcpy(inverse_map, inverse.data(), inverse.size_bytes(),
+                hipMemcpyHostToDevice) != hipSuccess) {
+    release();
+    return fail("trimmed head: upload failed");
+  }
+  GatherRows(output_.data, static_cast<const std::int32_t*>(id_map), head,
+             static_cast<std::uint32_t>(ids.size()), row_bytes, nullptr);
+  if (hipDeviceSynchronize() != hipSuccess || hipGetLastError() != hipSuccess) {
+    release();
+    return fail("trimmed head: row gather failed");
+  }
+  allocations_.push_back(head);
+  allocations_.push_back(id_map);
+  allocations_.push_back(inverse_map);
+  bytes_ += head_bytes + kTailMargin + ids.size_bytes() + inverse.size_bytes();
+  head_trim_.head = output_;
+  head_trim_.head.data = head;
+  head_trim_.head.rows = padded_rows;
+  head_trim_.inverse = static_cast<const std::int32_t*>(inverse_map);
+  head_trim_.ids = static_cast<const std::int32_t*>(id_map);
+  head_trim_.scored = static_cast<std::uint32_t>(ids.size());
+  head_trim_.threshold = threshold;
+  return true;
+}
+
+bool DeviceModel::SetHeadTrimSkipScored(bool on,
+                                        std::span<const std::int32_t> inverse,
+                                        std::string* error_msg) {
+  if (!on)
+    return true;
+  const auto fail = [&](const char* message) {
+    if (error_msg != nullptr)
+      *error_msg = message;
+    return false;
+  };
+  if (head_trim_.head.empty() || inverse.size() != output_.rows)
+    return fail("--vocab-trim-fallback-skip-scored needs the trimmed head");
+  const auto unscored = HeadTrimUnscoredIds(inverse);
+  void* list = nullptr;
+  if (unscored.empty() ||
+      hipMalloc(&list, unscored.size() * sizeof(std::int32_t)) != hipSuccess)
+    return fail("skip-scored: device allocation failed");
+  if (hipMemcpy(list, unscored.data(), unscored.size() * sizeof(std::int32_t),
+                hipMemcpyHostToDevice) != hipSuccess) {
+    (void)hipFree(list);
+    return fail("skip-scored: upload failed");
+  }
+  allocations_.push_back(list);
+  bytes_ += unscored.size() * sizeof(std::int32_t);
+  head_trim_.skip_scored = true;
+  head_trim_.unscored = static_cast<const std::int32_t*>(list);
+  head_trim_.n_unscored = static_cast<std::uint32_t>(unscored.size());
+  return true;
+}
+
+bool DeviceModel::SetHeadTrimTier2(std::uint32_t rows, float threshold,
+                                   std::span<const std::int32_t> ids,
+                                   std::string* error_msg) {
+  if (rows == 0)
+    return true;
+  const auto fail = [&](const char* message) {
+    if (error_msg != nullptr)
+      *error_msg = message;
+    return false;
+  };
+  if (head_trim_.head.empty() || head_trim_.threshold <= 0.0F)
+    return fail(
+        "--vocab-trim-tier2 needs the trimmed head and a fallback "
+        "threshold above 0");
+  if (rows >= output_.rows)
+    return fail("--vocab-trim-tier2 must be below the vocabulary size");
+  if (!(threshold <= 1.0F))
+    return fail("--vocab-trim-tier2-threshold is in [0, 1]");
+  head_trim_.tier2_rows = rows;
+  head_trim_.tier2_threshold =
+      threshold < 0.0F ? head_trim_.threshold : threshold;
+  head_trim_.tier2_tail =
+      static_cast<std::uint32_t>(HeadTrimTier2Tail(ids, rows));
   return true;
 }
 

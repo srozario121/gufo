@@ -854,6 +854,78 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.logits = f32(static_cast<std::size_t>(std::max(
                      e->options_.max_logit_rows, e->verify_rows_)) *
                  c.vocab_size);
+  if (const auto* trim = model.head_trim()) {
+    // One projection can carry a decode batch of 8 sessions by 8 rows, one
+    // verification chain or a wide copy verification (up to kWideRows); the
+    // fallback kernel flags at most kHeadTrimMaxRows, so the scratch holds
+    // that many rows.
+    static_assert(kWideRows <= kHeadTrimMaxRows);
+    const std::uint32_t head_rows = kHeadTrimMaxRows;
+    if (e->options_.max_logit_rows > kHeadTrimMaxRows) {
+      AssignError(error_msg,
+                  "the trimmed head scores at most 64 logit rows per pass "
+                  "(draft tokens up to 63)");
+      return nullptr;
+    }
+    e->head_compact_ = f32(std::size_t{head_rows} * trim->head.rows);
+    e->head_flags_ = Alloc<std::int32_t>(a, head_rows, error_msg);
+    e->head_counters_ = Alloc<unsigned long long>(a, 3, error_msg);
+    if (trim->tier2_rows != 0 && (e->head_flags2_ = Alloc<std::int32_t>(
+                                      a, head_rows, error_msg)) == nullptr)
+      return nullptr;
+    if (trim->timing) {
+      int device = 0;
+      int khz = 0;
+      if (hipGetDevice(&device) != hipSuccess ||
+          hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate,
+                                device) != hipSuccess ||
+          khz <= 0) {
+        AssignError(error_msg,
+                    "--vocab-trim-timing: the device reports no wall clock "
+                    "rate");
+        return nullptr;
+      }
+      e->head_ns_per_tick_ = 1.0e6 / static_cast<double>(khz);
+      e->head_timing_ = Alloc<unsigned long long>(
+          a, kHeadTimingCounters + kHeadTimingStamps, error_msg);
+      if (e->head_timing_ == nullptr)
+        return nullptr;
+    }
+    if (trim->counters) {
+      e->head_ctr_ = Alloc<unsigned long long>(
+          a, HeadCounterStats::kCounterCount, error_msg);
+      e->head_rowinfo_ = Alloc<std::int32_t>(a, head_rows, error_msg);
+      if (e->head_ctr_ == nullptr || e->head_rowinfo_ == nullptr)
+        return nullptr;
+    }
+    if (trim->rowlog) {
+      e->head_rowlog_ = Alloc<unsigned long long>(a, kRowLogWords, error_msg);
+      if (e->head_rowlog_ == nullptr)
+        return nullptr;
+    }
+    if (trim->discard_aware) {
+      e->head_argmax_ = Alloc<std::int32_t>(a, head_rows, error_msg);
+      e->head_defer_ = Alloc<std::int32_t>(a, head_rows, error_msg);
+      void* defer_host = nullptr;
+      void* flags_host = nullptr;
+      if (e->head_argmax_ == nullptr || e->head_defer_ == nullptr ||
+          !Check(e->host_allocations_.Allocate(
+                     &defer_host, head_rows * sizeof(std::int32_t)),
+                 "pinned deferred head flags", error_msg) ||
+          !Check(e->host_allocations_.Allocate(
+                     &flags_host, head_rows * sizeof(std::int32_t)),
+                 "pinned head flags", error_msg))
+        return nullptr;
+      e->head_defer_host_ = static_cast<std::int32_t*>(defer_host);
+      e->head_flags_host_ = static_cast<std::int32_t*>(flags_host);
+      std::fill_n(e->head_defer_host_, head_rows, 0);
+    }
+    e->head_quantized_ = Alloc<std::uint8_t>(
+        a, std::size_t{head_rows} * (trim->head.cols / 32) * 36, error_msg);
+    if (e->head_compact_ == nullptr || e->head_flags_ == nullptr ||
+        e->head_counters_ == nullptr || e->head_quantized_ == nullptr)
+      return nullptr;
+  }
   {
     void* control = nullptr;
     void* tokens = nullptr;
@@ -1453,6 +1525,253 @@ DeviceTensor Executor::DraftTable(const Session& session) const noexcept {
   table.data = session.mtp_.draft_rows;
   table.rows = speculative::kDraftVocabExtraRows;
   return table;
+}
+
+bool Executor::HeadProject(const float* x, float* out, std::uint32_t rows,
+                           bool batch, bool fallback, std::string* error_msg,
+                           const HeadChains* chains, std::uint32_t site,
+                           std::uint32_t sessions) const {
+  const auto& full = model_->output();
+  const auto* trim = model_->head_trim();
+  if (trim == nullptr)
+    return batch ? DenseBatch(full, x, out, rows, error_msg)
+                 : Dense(full, x, out, rows, error_msg);
+  if (rows == 0 || rows > kHeadTrimMaxRows) {
+    AssignError(error_msg, "trimmed head: logit rows outside 1..64");
+    return false;
+  }
+  const std::uint32_t vocab = full.rows;
+  // Timing stamps are kernels on the stream, so they run (and survive) inside
+  // captured graphs; none is launched unless --vocab-trim-timing is on.
+  const bool timed = head_timing_ != nullptr;
+  const bool with_fallback = fallback && trim->threshold > 0.0F;
+  const bool tier2 = with_fallback && trim->tier2_rows != 0;
+  const std::int32_t* final_flags = head_flags_;
+  // A chain mode other than "read now" needs the argmax of each row and the
+  // chain's policy kernel (--vocab-trim-discard-aware).
+  bool chained = false;
+  if (with_fallback && chains != nullptr && head_argmax_ != nullptr)
+    for (std::uint32_t b = 0; b < chains->count; ++b)
+      chained = chained || chains->mode[b] != kHeadChainInline;
+  if (head_rowlog_ != nullptr)
+    HeadRowLogCall(head_rowlog_, site, rows, sessions, stream_);
+  if (timed) {
+    HeadTimingStamp(head_timing_, 0, stream_);
+    HeadTimingStamp(head_timing_, 4, stream_);
+  }
+  if (!(batch ? DenseBatch(trim->head, x, head_compact_, rows, error_msg)
+              : Dense(trim->head, x, head_compact_, rows, error_msg)))
+    return false;
+  if (timed)
+    HeadTimingStamp(head_timing_, 1, stream_);
+  ExpandHeadLogits(head_compact_, trim->inverse, out, rows, vocab,
+                   trim->head.rows, stream_);
+  if (with_fallback) {
+    if (timed)
+      HeadTimingStamp(head_timing_, 2, stream_);
+    HeadConfidence(head_compact_, rows, trim->scored, trim->head.rows,
+                   trim->threshold, head_flags_, head_counters_, stream_,
+                   chained ? trim->ids : nullptr,
+                   chained ? head_argmax_ : nullptr);
+    if (head_rowlog_ != nullptr)
+      HeadRowLogFlags(head_rowlog_, site, kRowLogFlagged, head_flags_, rows,
+                      stream_);
+    if (chained) {
+      HeadChainPolicy(*chains, head_argmax_, head_flags_, head_defer_, rows,
+                      head_timing_, stream_);
+    }
+    if (head_rowlog_ != nullptr)
+      HeadRowLogFlags(head_rowlog_, site, kRowLogFlaggedFinal, head_flags_,
+                      rows, stream_);
+    if (timed)
+      HeadTimingStamp(head_timing_, 3, stream_);
+    final_flags = HeadFallbackPass(x, out, rows);
+  }
+  if (timed)
+    HeadTimingFinish(head_timing_, final_flags, rows, with_fallback, stream_,
+                     false, tier2 ? head_flags_ : nullptr);
+  // After the timing finish, so the counters' own kernel is not in phase d.
+  if (head_ctr_ != nullptr && with_fallback)
+    HeadCountFlagged(head_compact_, trim->head.rows, trim->scored, trim->ids,
+                     out, vocab, trim->inverse, final_flags, head_rowinfo_,
+                     rows, head_ctr_, stream_);
+  return Check(hipGetLastError(), "trimmed head", error_msg);
+}
+
+const std::int32_t* Executor::HeadFallbackPass(const float* x, float* out,
+                                               std::uint32_t rows) const {
+  const auto& full = model_->output();
+  const auto* trim = model_->head_trim();
+  const std::uint32_t vocab = full.rows;
+  const std::size_t row_bytes = model_->output_row_bytes();
+  // The head rows the full pass reads: all of them, or (skip-scored) only
+  // those the compact set does not hold, named by `list`. Index ranges are
+  // over that sequence; `below` is how many of its entries are token ids under
+  // the second tier's N.
+  const std::int32_t* list = trim->skip_scored ? trim->unscored : nullptr;
+  const std::uint32_t total = trim->skip_scored ? trim->n_unscored : vocab;
+  const std::uint32_t below = trim->skip_scored
+                                  ? trim->tier2_rows - trim->tier2_tail
+                                  : trim->tier2_rows;
+  FullHeadQuantize(x, head_flags_, full.cols, rows, head_quantized_, stream_);
+  if (trim->tier2_rows == 0) {
+    FullHeadRead(full.data, row_bytes, full.cols, vocab, 0, total, head_flags_,
+                 rows, out, head_counters_, head_quantized_, stream_, list);
+    return head_flags_;
+  }
+  // Second tier: the first tier2_rows token ids, then the confidence over
+  // them and the compact set's tail decides which rows escalate; the
+  // escalation completes those rows (the tier's values stay).
+  FullHeadRead(full.data, row_bytes, full.cols, vocab, 0, below, head_flags_,
+               rows, out, nullptr, head_quantized_, stream_, list);
+  HeadTier2Confidence(out, vocab, head_compact_, trim->head.rows,
+                      trim->tier2_tail, trim->scored, trim->tier2_rows,
+                      trim->tier2_threshold, head_flags_, head_flags2_, rows,
+                      stream_);
+  if (head_timing_ != nullptr)
+    HeadTimingStamp(head_timing_, 5, stream_);
+  FullHeadRead(full.data, row_bytes, full.cols, vocab, below, total,
+               head_flags2_, rows, out, head_counters_, head_quantized_,
+               stream_, list);
+  return head_flags2_;
+}
+
+bool Executor::ResolveDeferredHeadRows(std::uint32_t from, std::uint32_t rows,
+                                       float* host_rows,
+                                       std::string* error_msg) const {
+  const auto* trim = model_->head_trim();
+  if (trim == nullptr || head_defer_host_ == nullptr || !head_lazy_ ||
+      from >= rows)
+    return true;
+  const std::uint32_t vocab = config().vocab_size;
+  // This session's chain starts where SelectBatchLogits put it.
+  const std::uint32_t first =
+      selected_logits_ != nullptr && batch_logits_ != nullptr
+          ? static_cast<std::uint32_t>((selected_logits_ - batch_logits_) /
+                                       vocab)
+          : 0;
+  if (first + rows > head_last_rows_) {
+    AssignError(error_msg, "deferred head rows outside the last head call");
+    return false;
+  }
+  // Only a deferred row the loop has reached starts a pass; the other rows of
+  // the chain may never be reached.
+  if (head_defer_host_[first + from] == 0)
+    return true;
+  std::uint32_t wanted[kHeadTrimMaxRows];
+  std::uint32_t count = 0;
+  std::fill_n(head_flags_host_, head_last_rows_, 0);
+  for (std::uint32_t j = from; j < rows; ++j) {
+    if (head_defer_host_[first + j] == 0)
+      continue;
+    head_flags_host_[first + j] = 1;
+    wanted[count++] = j;
+  }
+  if (count == 0)
+    return true;
+  const bool timed = head_timing_ != nullptr;
+  if (!Check(hipMemcpyAsync(head_flags_, head_flags_host_,
+                            head_last_rows_ * sizeof(std::int32_t),
+                            hipMemcpyHostToDevice, stream_),
+             "deferred head flags", error_msg))
+    return false;
+  if (timed)
+    HeadTimingStamp(head_timing_, 3, stream_);
+  const std::int32_t* final_flags =
+      HeadFallbackPass(head_last_x_, head_last_out_, head_last_rows_);
+  if (timed)
+    HeadTimingFinish(head_timing_, final_flags, head_last_rows_, true, stream_,
+                     true, trim->tier2_rows != 0 ? head_flags_ : nullptr);
+  if (head_ctr_ != nullptr)
+    HeadCountFlagged(head_compact_, trim->head.rows, trim->scored, trim->ids,
+                     head_last_out_, config().vocab_size, trim->inverse,
+                     final_flags, head_rowinfo_, head_last_rows_, head_ctr_,
+                     stream_);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    if (!Check(hipMemcpyAsync(
+                   logits_host_ + std::size_t{i} * vocab,
+                   head_last_out_ + std::size_t{first + wanted[i]} * vocab,
+                   std::size_t{vocab} * sizeof(float), hipMemcpyDeviceToHost,
+                   stream_),
+               "deferred head rows", error_msg))
+      return false;
+  }
+  if (!Check(hipGetLastError(), "deferred head pass", error_msg) ||
+      !Check(hipStreamSynchronize(stream_), "deferred head pass", error_msg))
+    return false;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    std::copy_n(logits_host_ + std::size_t{i} * vocab, vocab,
+                host_rows + std::size_t{wanted[i]} * vocab);
+    head_defer_host_[first + wanted[i]] = 0;
+  }
+  return true;
+}
+
+void Executor::RecordHeadChain(std::uint32_t rows, std::uint32_t keep) const {
+  if (head_rowlog_ != nullptr && rows != 0)
+    HeadRowLogChain(head_rowlog_, rows, keep, stream_);
+  if (head_ctr_ == nullptr || rows == 0)
+    return;
+  // A batched decode's head call carried every session's rows; this session's
+  // chain starts where SelectBatchLogits put it.
+  const std::uint32_t first =
+      selected_logits_ != nullptr && batch_logits_ != nullptr
+          ? static_cast<std::uint32_t>((selected_logits_ - batch_logits_) /
+                                       config().vocab_size)
+          : 0;
+  if (first + rows > kHeadTrimMaxRows)
+    return;
+  HeadRecordChain(head_flags2_ != nullptr ? head_flags2_ : head_flags_,
+                  head_rowinfo_, first, rows, keep, head_ctr_, stream_);
+}
+
+HeadCounterStats Executor::HeadCounterStatistics() const {
+  if (head_ctr_ == nullptr)
+    return {};
+  unsigned long long counters[HeadCounterStats::kCounterCount]{};
+  if (hipMemcpyAsync(counters, head_ctr_, sizeof(counters),
+                     hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+      hipStreamSynchronize(stream_) != hipSuccess)
+    return {};
+  return HeadCounterStats::FromCounters(counters);
+}
+
+HeadRowLogStats Executor::HeadRowLogStatistics() const {
+  if (head_rowlog_ == nullptr)
+    return {};
+  unsigned long long counters[kRowLogWords]{};
+  if (hipMemcpyAsync(counters, head_rowlog_, sizeof(counters),
+                     hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+      hipStreamSynchronize(stream_) != hipSuccess)
+    return {};
+  return HeadRowLogStats::FromCounters(counters);
+}
+
+HeadTrimStats Executor::HeadStatistics() const {
+  HeadTrimStats stats;
+  if (head_counters_ == nullptr)
+    return stats;
+  unsigned long long counters[3]{};
+  if (hipMemcpyAsync(counters, head_counters_, sizeof(counters),
+                     hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+      hipStreamSynchronize(stream_) != hipSuccess)
+    return stats;
+  stats.rows = counters[0];
+  stats.fallbacks = counters[1];
+  stats.full_reads = counters[2];
+  return stats;
+}
+
+HeadTimingStats Executor::HeadTimingStatistics() const {
+  if (head_timing_ == nullptr)
+    return {};
+  unsigned long long counters[HeadTimingStats::kCounterCount]{};
+  static_assert(HeadTimingStats::kCounterCount == kHeadTimingCounters);
+  if (hipMemcpyAsync(counters, head_timing_, sizeof(counters),
+                     hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+      hipStreamSynchronize(stream_) != hipSuccess)
+    return {};
+  return HeadTimingStats::FromCounters(counters, head_ns_per_tick_);
 }
 
 bool Executor::DraftLogits(const Session& session, const float* x,

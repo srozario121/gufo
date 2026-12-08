@@ -218,6 +218,70 @@ public:
   [[nodiscard]] bool SetDraftVocab(std::uint32_t prefix_rows,
                                    std::vector<std::int32_t> specials,
                                    std::string* error_msg);
+  /// The trimmed target head (head_trim.hpp): the set's rows of output() in a
+  /// compact copy, and the token ID -> compact row map.
+  struct HeadTrim {
+    DeviceTensor head;                     ///< rows = padded compact rows
+    const std::int32_t* inverse{nullptr};  ///< device, vocab entries
+    const std::int32_t* ids{nullptr};      ///< device, compact row -> token ID
+    std::uint32_t scored{0};               ///< compact rows that are real
+    float threshold{0.0F};                 ///< fallback below this top prob
+    bool timing{false};  ///< stamp device timestamps (--vocab-trim-timing)
+    bool counters{
+        false};  ///< count what the fallback buys (--vocab-trim-counters)
+    bool discard_aware{false};  ///< --vocab-trim-discard-aware
+    bool rowlog{false};         ///< --vocab-trim-rowlog
+    /// --vocab-trim-tier2: a flagged row is first re-scored over the first
+    /// `tier2_rows` token ids (0 = off), and goes on to the full matrix only
+    /// if its top probability over those and the compact set is under
+    /// `tier2_threshold`. `tier2_tail` is how many compact rows lie below
+    /// `tier2_rows`.
+    std::uint32_t tier2_rows{0};
+    float tier2_threshold{0.0F};
+    std::uint32_t tier2_tail{0};
+    /// --vocab-trim-fallback-skip-scored: the full pass reads only the
+    /// `n_unscored` head rows the compact set does not hold (`unscored`, ids
+    /// ascending, device) and keeps the compact values of the scored ones.
+    bool skip_scored{false};
+    const std::int32_t* unscored{nullptr};
+    std::uint32_t n_unscored{0};
+  };
+  /// Gathers output() rows `ids` (ascending token IDs, `padded_rows` >= their
+  /// count) into a compact device copy and keeps `inverse` (one entry per
+  /// output row, -1 for a row that is not scored) beside it. Needs a Q8_0
+  /// head. The compact copy is read-only after this.
+  [[nodiscard]] bool SetHeadTrim(std::span<const std::int32_t> ids,
+                                 std::span<const std::int32_t> inverse,
+                                 std::uint32_t padded_rows, float threshold,
+                                 std::string* error_msg);
+  /// Turns the head's device-side timing on (default off); needs SetHeadTrim.
+  void SetHeadTrimTiming(bool on) noexcept { head_trim_.timing = on; }
+  /// Turns the fallback's measurement counters on (default off); needs
+  /// SetHeadTrim.
+  void SetHeadTrimCounters(bool on) noexcept { head_trim_.counters = on; }
+  /// Logs the rows of every head call by call site (default off); needs
+  /// SetHeadTrim.
+  void SetHeadTrimRowLog(bool on) noexcept { head_trim_.rowlog = on; }
+  /// Discard-aware flagging (--vocab-trim-discard-aware; default off): chains
+  /// do not pay a full-head read for rows that cannot be used. Needs
+  /// SetHeadTrim and a threshold above 0.
+  void SetHeadTrimDiscardAware(bool on) noexcept {
+    head_trim_.discard_aware = on && head_trim_.threshold > 0.0F;
+  }
+  /// Turns the second tier of the fallback on (default off): `rows` leading
+  /// token ids, the tier's threshold (negative: the fallback's own), the
+  /// compact set's ids. Needs SetHeadTrim and a threshold above 0; `rows` must
+  /// be below the vocabulary.
+  [[nodiscard]] bool SetHeadTrimTier2(std::uint32_t rows, float threshold,
+                                      std::span<const std::int32_t> ids,
+                                      std::string* error_msg);
+  /// Turns on skipping the scored rows in the full pass (default off); needs
+  /// SetHeadTrim. `inverse` is the same map SetHeadTrim took.
+  [[nodiscard]] bool SetHeadTrimSkipScored(
+      bool on, std::span<const std::int32_t> inverse, std::string* error_msg);
+  [[nodiscard]] const HeadTrim* head_trim() const noexcept {
+    return head_trim_.head.empty() ? nullptr : &head_trim_;
+  }
   const DeviceMixer& hc_head() const noexcept { return hc_head_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
   [[nodiscard]] bool has_mtp() const noexcept { return has_mtp_; }
@@ -260,6 +324,7 @@ private:
   DeviceTensor draft_source_;
   std::size_t draft_source_bytes_{0};
   std::vector<std::int32_t> draft_specials_;
+  HeadTrim head_trim_;
   DeviceMixer hc_head_;
   std::vector<DeviceLayer> layers_;
   DeviceLayer mtp_;
