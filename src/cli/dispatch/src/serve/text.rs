@@ -151,7 +151,8 @@ impl Config {
 }
 
 const DEPRECATED_DRAFT: &[u8] = b"Deprecated and ignored: each model sets its draft length";
-const DRAFT_TOKENS: &[u8] = b"The Flash-Next MTP draft limit (1..14, default 7; DFlash2 at most 7); \
+const DRAFT_TOKENS: &[u8] =
+    b"The Flash-Next MTP draft limit (1..14, default 7; DFlash2 at most 7); \
 ignored by other models";
 const TRACE_HELP: &[u8] = b"Append text request bodies, rendered prompts, generated text and \
 replies to PATH as JSON Lines; the file holds client content";
