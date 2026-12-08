@@ -9,8 +9,9 @@
 // must be exact); limits 8..14 are a recorded diagnostic.
 //
 // Usage: depth_session_test --model FIRST.gguf --mtp-model MTP.gguf
-//          [--record OUT.jsonl]
-// --record writes one JSON line per limit,
+//          [--vocab-trim-set IDS] [--record OUT.jsonl]
+// --vocab-trim-set runs the served head (configuration G: threshold 0.25,
+// discard-aware, skip-scored). --record writes one JSON line per limit,
 // prompt and config with the tokens, so the limit-7 tokens of this build can
 // be compared with the logging-only build's: this file uses only API that
 // build has too, and a build that refuses limits past seven records that.
@@ -50,7 +51,7 @@ constexpr std::uint32_t kFirstLimit = 7;
 constexpr std::uint32_t kLastLimit = 14;
 
 struct Args {
-  std::string model, mtp, record;
+  std::string model, mtp, trim, record;
 };
 
 qfn::ModelOptions Options(const Args& args, std::uint32_t limit) {
@@ -58,6 +59,12 @@ qfn::ModelOptions Options(const Args& args, std::uint32_t limit) {
                             .mtp_model_path = args.mtp,
                             .max_draft_tokens = limit,
                             .decode_concurrency = 1};
+  if (!args.trim.empty()) {
+    options.head_trim_set_path = args.trim;
+    options.head_trim_threshold = 0.25F;
+    options.head_trim_discard_aware = true;
+    options.head_trim_skip_scored = true;
+  }
   return qwen38_flash_next_test::FlashNext(options);
 }
 
@@ -229,12 +236,14 @@ int main(int argc, char** argv) {
       args.mtp = argv[i + 1];
     else if (flag == "--record")
       args.record = argv[i + 1];
+    else if (flag == "--vocab-trim-set")
+      args.trim = argv[i + 1];
     else
       args.model.clear();
   }
   if (args.model.empty() || args.mtp.empty() || argc % 2 == 0) {
     std::cerr << "Usage: depth_session_test --model FIRST.gguf --mtp-model "
-                 "MTP.gguf [--record OUT.jsonl]\n";
+                 "MTP.gguf [--vocab-trim-set IDS] [--record OUT.jsonl]\n";
     return 77;
   }
   std::ofstream record;
