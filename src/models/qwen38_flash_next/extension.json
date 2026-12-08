@@ -199,6 +199,12 @@
       "ctest": "qwen38_flash_next\\.mtp_sampling",
       "check_pr": true,
       "windows_build": true
+    },
+    {
+      "target": "qwen38_flash_next_mtp_depth_test",
+      "ctest": "qwen38_flash_next\\.mtp_depth",
+      "check_pr": true,
+      "windows_build": true
     }
   ],
   "test_labels": [

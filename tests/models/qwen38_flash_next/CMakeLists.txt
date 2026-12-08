@@ -32,6 +32,10 @@ add_qwen38_flash_next_test(config gufo_qwen38_flash_next "cpu")
 # The MTP draft policy priced with this model's measured costs.
 add_qwen38_flash_next_test(mtp_sampling
   "gufo_qwen38_flash_next;gufo_qwen_qwen4exp_engine_host" "cpu")
+# The depth-14 limit: at seven every policy decision is v0.41.0's
+# (tests/families/qwen/qwen4exp/upstream_mtp_policy.hpp).
+add_qwen38_flash_next_test(mtp_depth
+  "gufo_qwen38_flash_next;gufo_qwen_qwen4exp_engine_host" "cpu")
 
 if (ENGINE_ENABLE_HIP)
   add_library(qwen38_flash_next_test_hip INTERFACE)
@@ -105,10 +109,18 @@ if (ENGINE_ENABLE_HIP)
     continuation_probe.cpp)
   target_link_libraries(qwen38_flash_next_continuation_probe PRIVATE
     qwen38_flash_next_test_hip)
+  # Depth-14 probe build: every limit 7..14 against ordinary decoding, chains
+  # past eight rows through ForwardWide (needs the model files; run by hand,
+  # see the file's usage).
+  add_executable(qwen38_flash_next_depth_session_test EXCLUDE_FROM_ALL
+    depth_session_test.cpp)
+  target_link_libraries(qwen38_flash_next_depth_session_test PRIVATE
+    qwen38_flash_next_test_hip)
   add_custom_target(qwen38_flash_next_model_tests
     DEPENDS qwen38_flash_next_session_test qwen38_flash_next_snapshot_test
       qwen38_flash_next_continuation_adapter_test
       qwen38_flash_next_layered_prefill_test
-      qwen38_flash_next_stage_seam_test)
+      qwen38_flash_next_stage_seam_test
+      qwen38_flash_next_depth_session_test)
 
 endif()

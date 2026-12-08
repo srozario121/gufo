@@ -16,7 +16,7 @@ add_dependencies(qwen4_35b_a3b_tests qwen4_35b_a3b_mtp_sampling_test)
 # model (fork_defaults_test.cpp).
 add_executable(qwen4_35b_a3b_fork_defaults_test fork_defaults_test.cpp)
 target_link_libraries(qwen4_35b_a3b_fork_defaults_test PRIVATE
-  gufo_qwen4_35b_a3b gufo_qwen_qwen4exp_model)
+  gufo_qwen4_35b_a3b gufo_qwen_qwen4exp_engine_host)
 add_test(NAME qwen4_35b_a3b.fork_defaults
   COMMAND qwen4_35b_a3b_fork_defaults_test)
 set_tests_properties(qwen4_35b_a3b.fork_defaults PROPERTIES

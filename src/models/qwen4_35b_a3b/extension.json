@@ -210,6 +210,12 @@
       "ctest": "qwen4_35b_a3b\\.probe",
       "check_pr": true,
       "windows_build": true
+    },
+    {
+      "target": "qwen4_35b_a3b_fork_defaults_test",
+      "ctest": "qwen4_35b_a3b\\.fork_defaults",
+      "check_pr": true,
+      "windows_build": true
     }
   ],
   "test_labels": [
