@@ -248,6 +248,14 @@ add_test(NAME qwen4exp.invalid_expert_routing
   COMMAND qwen4exp_wide_verification_test --invalid-router-only)
 set_tests_properties(qwen4exp.invalid_expert_routing PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
+# GUFO_DISABLE_WIDE16=1 (item 94, Flash-Next's Options::wide16_verification):
+# Forward keeps eight verification rows and every longer chain keeps
+# ForwardWide; the wide checks still pass.
+add_test(NAME qwen4exp.wide_verification_wide16_off
+  COMMAND qwen4exp_wide_verification_test)
+set_tests_properties(qwen4exp.wide_verification_wide16_off PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151"
+  ENVIRONMENT "GUFO_DISABLE_WIDE16=1")
 # The rope phase and RMS checks compare against the scalar CPU oracle.
 target_link_libraries(qwen4exp_attention_ops_test PRIVATE
   gufo_qwen_qwen4exp_reference)

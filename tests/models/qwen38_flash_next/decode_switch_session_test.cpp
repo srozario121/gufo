@@ -1,11 +1,13 @@
 // Decode switches (decode_switches.hpp) on the depth-14 probe build: with
-// GUFO_DISABLE_DECODE_GRAPHS=1 (1-8-row target passes run eagerly) or
-// GUFO_DISABLE_DECODE_OVERLAP=1 (no shared-expert side stream), decoding must
-// be exactly what it is with both switches unset: the same tokens, cycle
+// GUFO_DISABLE_DECODE_GRAPHS=1 (1-8-row target passes run eagerly),
+// GUFO_DISABLE_DECODE_OVERLAP=1 (no shared-expert side stream) or
+// GUFO_DISABLE_WIDE16=1 (9-16-row chains verify through ForwardWide), decoding
+// must be exactly what it is with every switch unset: the same tokens, cycle
 // widths, draft counts and sampler state, at MTP limits 7 and 14, greedy with
 // and without penalties and seeded sampled, on a prompt-lookup prompt and a
 // prose prompt. Ordinary (autoregressive) decoding is compared too: its
-// one-row passes are graphs as well. Every mismatch fails the run.
+// one-row passes are graphs as well. Greedy speculative decoding must also
+// emit ordinary decoding's tokens. Every mismatch fails the run.
 //
 // Executor::Create reads the switches, so each configuration loads the model
 // again with its environment; each load prints the [decode-switches] line
@@ -62,24 +64,29 @@ qfn::ModelOptions Options(const Args& args, std::uint32_t limit) {
   return qwen38_flash_next_test::FlashNext(options);
 }
 
-/// A configuration's environment: GUFO_DISABLE_DECODE_GRAPHS and
-/// GUFO_DISABLE_DECODE_OVERLAP, nullptr for unset.
+/// A configuration's environment: GUFO_DISABLE_DECODE_GRAPHS,
+/// GUFO_DISABLE_DECODE_OVERLAP and GUFO_DISABLE_WIDE16, nullptr for unset.
 struct Switches {
   std::string name;
   const char* graphs;
   const char* overlap;
+  const char* wide16;
 };
 
-const std::array<Switches, 3> kSwitches{{
-    {"unset", nullptr, nullptr},  // the reference: must run first
-    {"graphs-off", "1", nullptr},
-    {"overlap-off", nullptr, "1"},
+const std::array<Switches, 4> kSwitches{{
+    {"unset", nullptr, nullptr, nullptr},  // the reference: must run first
+    {"graphs-off", "1", nullptr, nullptr},
+    {"overlap-off", nullptr, "1", nullptr},
+    // Item 94: 9-16-row chains verify through ForwardWide again. Equal
+    // results mean the one-pass verification changed no bit end to end.
+    {"wide16-off", nullptr, nullptr, "1"},
 }};
 
 void Apply(const Switches& s) {
   for (const auto& [name, value] :
        {std::pair{qfn::kDisableDecodeGraphsEnv, s.graphs},
-        std::pair{qfn::kDisableDecodeOverlapEnv, s.overlap}}) {
+        std::pair{qfn::kDisableDecodeOverlapEnv, s.overlap},
+        std::pair{qfn::kDisableWide16Env, s.wide16}}) {
     if (value == nullptr)
       unsetenv(name);
     else
@@ -212,38 +219,13 @@ int main(int argc, char** argv) {
         failed = true;
         continue;
       }
-      const bool is_reference = sw.graphs == nullptr && sw.overlap == nullptr;
+      const bool is_reference =
+          sw.graphs == nullptr && sw.overlap == nullptr && sw.wide16 == nullptr;
       try {
         if (prompts.empty())
           prompts = MakePrompts(*model);
-        for (std::size_t p = 0; p < prompts.size(); ++p) {
-          for (std::size_t c = 0; c < kConfigs.size(); ++c) {
-            const std::string label =
-                sw.name + " limit " + std::to_string(limit) + " " +
-                prompts[p].name + " " + std::string(kConfigNames[c]);
-            auto run = Speculative(*model, prompts[p].tokens, kConfigs[c]);
-            if (is_reference) {
-              std::cout << label << ": reference, widest cycle "
-                        << (run.widths.empty()
-                                ? 0
-                                : *std::ranges::max_element(run.widths))
-                        << '\n';
-              reference[{limit, p, c}] = std::move(run);
-              continue;
-            }
-            const auto& want = reference.at({limit, p, c});
-            const auto matched = Matched(want.tokens, run.tokens);
-            const bool same = run == want;
-            std::cout << label << ": " << (same ? "ok" : "MISMATCH")
-                      << ", matched " << matched << "/" << want.tokens.size()
-                      << (run.widths == want.widths ? "" : ", widths differ")
-                      << (run.drafted == want.drafted ? "" : ", drafts differ")
-                      << (run.rng == want.rng ? "" : ", sampler state differs")
-                      << '\n';
-            failed = failed || !same;
-          }
-        }
-        // Ordinary decoding does not depend on the draft limit.
+        // Ordinary decoding does not depend on the draft limit. It runs
+        // first, so greedy speculative decoding can be compared with it.
         if (limit == kLimits.front()) {
           for (std::size_t p = 0; p < prompts.size(); ++p) {
             for (std::size_t c = 0; c < 2; ++c) {  // the greedy configs
@@ -263,6 +245,44 @@ int main(int argc, char** argv) {
                         << want.size() << '\n';
               failed = failed || !same;
             }
+          }
+        }
+        for (std::size_t p = 0; p < prompts.size(); ++p) {
+          for (std::size_t c = 0; c < kConfigs.size(); ++c) {
+            const std::string label =
+                sw.name + " limit " + std::to_string(limit) + " " +
+                prompts[p].name + " " + std::string(kConfigNames[c]);
+            auto run = Speculative(*model, prompts[p].tokens, kConfigs[c]);
+            if (c < 2) {
+              // Greedy speculative decoding must emit ordinary decoding's
+              // tokens, in every configuration and at every limit.
+              const auto& ordinary = ordinary_reference.at({p, c});
+              const bool same = run.tokens == ordinary;
+              std::cout << label << ": greedy vs ordinary "
+                        << (same ? "ok" : "MISMATCH") << ", matched "
+                        << Matched(ordinary, run.tokens) << "/"
+                        << ordinary.size() << '\n';
+              failed = failed || !same;
+            }
+            if (is_reference) {
+              std::cout << label << ": reference, widest cycle "
+                        << (run.widths.empty()
+                                ? 0
+                                : *std::ranges::max_element(run.widths))
+                        << '\n';
+              reference[{limit, p, c}] = std::move(run);
+              continue;
+            }
+            const auto& want = reference.at({limit, p, c});
+            const auto matched = Matched(want.tokens, run.tokens);
+            const bool same = run == want;
+            std::cout << label << ": " << (same ? "ok" : "MISMATCH")
+                      << ", matched " << matched << "/" << want.tokens.size()
+                      << (run.widths == want.widths ? "" : ", widths differ")
+                      << (run.drafted == want.drafted ? "" : ", drafts differ")
+                      << (run.rng == want.rng ? "" : ", sampler state differs")
+                      << '\n';
+            failed = failed || !same;
           }
         }
       } catch (const std::exception& e) {
