@@ -19,7 +19,7 @@ and batch controllers decide exactly as v0.41.0's
 | `reports_drafter_timing` | false | true | H: draft_ms/verify_ms/drafter keys |
 | `max_mtp_draft_tokens` | 7 | 14 | C: --draft-tokens limit, [mtp-depth] line, served limit |
 | `reads_decode_switches` | false | true | D: GUFO_DISABLE_* env and the startup line |
-| `wide16_verification` | false | true | E: max_verify_rows, scratch sizes, vector_rows |
+| `wide16_verification` | false | true | E: max_verify_rows, scratch sizes, vector_rows, the one-pass Forward and its graphs, the engine route |
 
 Options declared only in Flash-Next's extension.json (C:
 `--mtp-draft-vocab-prefix/-set`) and the serve launch's `provider.id ==
@@ -34,8 +34,9 @@ Options declared only in Flash-Next's extension.json (C:
 | H drafter timing | 51, 52 | done, gated; 53 (scheduler cap) not needed, check-source-layout passes |
 | C MTP depth/cap | 08-12, 45, 46, 48, 50 | done; 13 (style) left to the formatter |
 | D decode switches | 14-16 | done, gated |
-| E wide16 | 17-19 | done (infrastructure only: no pass uses 9-16 vector rows yet) |
-| E wide16 | 34-40, 42 | NOT STARTED: 34 (one-pass Forward: segments, WideVerifyPle/Mixer, logits in pieces) into executor_passes.cpp/executor_layers.cpp beside #1561's stage hooks, 35 graphs, 36/38/40 tests, 37 engine, 39 head row |
+| E wide16 | 17-19, 34-38 | done, gated (one-pass Forward and its graphs in executor_passes.cpp; engine route; tests; 37 without the head mode, which F adds back) |
+| E wide16 | 39, 40 | NOT STARTED: both need F's lazy head rows (head_first_row_, the 12-row lazy-head test) |
+| E wide16 | 42 | style: left to the formatter |
 | F trimmed head | 23-32, 43, 47 | NOT STARTED |
 | E/F | 33 | NOT STARTED (needs F's head mode) |
 | I Qwen4 trim | 55-59 | NOT STARTED (54 dropped: #1657 is in v0.41.0) |
@@ -73,6 +74,7 @@ ctest --preset cpu-test -R 'qwen4_35b_a3b\.|qwen38_flash_next\.|qwen4exp\.|cache
 ```
 
 GPU (window 1 in PLAN.md section 5): `qwen4exp.wide_verification` (stream
-flags both ways), `hc_mix_ops`, `routed_wmma_ops`, `projection_ops`,
+flags both ways; its executor sets Flash-Next's decode_switches and
+wide16_verification) and `qwen4exp.wide_verification_wide16_off`, `hc_mix_ops`, `routed_wmma_ops`, `projection_ops`,
 `qwen38_flash_next.decode_switch_session`, `depth_session_test` 7..14, and
 the Qwen4 logits bit check against stock v0.41.0.
