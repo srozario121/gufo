@@ -159,6 +159,18 @@ std::shared_ptr<Model> Model::Load(
                                std::to_string(draft_limit) + " draft tokens"));
     return nullptr;
   }
+  // A deeper MTP limit does not reach DFlash2: one drafter block proposes at
+  // most kMaxDraft tokens, and PendingDecode::d2_top and the request arrays
+  // hold that many. At upstream's limit of seven this never refuses.
+  static_assert(static_cast<std::uint32_t>(Dflash2::kMaxDraft) ==
+                kMaxBatchedMtpDraftTokens);
+  if (!options.dflash_model_path.empty() &&
+      options.max_draft_tokens >
+          static_cast<std::uint32_t>(Dflash2::kMaxDraft)) {
+    AssignError(error_msg, std::string(options.traits->display_name()) +
+                               " DFlash2 supports at most seven draft tokens");
+    return nullptr;
+  }
   m->options_ = options;
   m->source_ = weights ? std::move(weights)
                        : ext::qwen::qwen4exp::CreateGgufWeightSource(

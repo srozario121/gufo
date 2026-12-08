@@ -992,10 +992,11 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   // The served limit (serve --draft-tokens for Flash-Next; otherwise the
   // provider default of seven), for a model that takes MTP chains past
   // seven (ModelTraits::max_mtp_draft_tokens). Others keep the engine
-  // default, as upstream.
+  // default, as upstream. DFlash2 takes it too, so a limit above its
+  // seven-draft block is refused at load (Model::Load) instead of ignored.
   const bool draft_limit_option =
       traits.max_mtp_draft_tokens() != kDefaultMtpDraftTokens;
-  if (draft_limit_option && use_mtp &&
+  if (draft_limit_option && (use_mtp || use_dflash) &&
       options.speculative.max_draft_tokens != 0)
     model_options.max_draft_tokens = options.speculative.max_draft_tokens;
   // Before the weights load, as the serve flags' own validation is.
