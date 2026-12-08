@@ -826,9 +826,11 @@ void CheckVectorGrouping(bool down = false) {
         throw std::runtime_error("paired reference projection failed");
       const auto reference_b = check_output(paired_scalar, tokens);
       const auto widths =
-          down ? std::vector{2,  3,  4,  7,  8,   10,  20, 21,
-                             30, 40, 79, 80, 160, 319, 640}
-               : std::vector{2, 3, 4, 7, 8, 9, 16, 31, 32, 33, 64};
+          down ? std::vector{2,   3,   4,   7,   8,   10,  20,  21,  30,
+                             40,  79,  80,  90,  100, 110, 120, 130, 140,
+                             150, 160, 319, 640}
+               : std::vector{2,  3,  4,  7,  8,  9,  10, 11, 12,
+                             13, 14, 15, 16, 31, 32, 33, 64};
       for (int n : widths) {
         CheckHip(hipMemcpy(batch, dirty.data(), dirty.size() * sizeof(float),
                            hipMemcpyHostToDevice),
@@ -873,7 +875,8 @@ void CheckVectorGrouping(bool down = false) {
         const auto gated_reference = Download(scalar, dirty.size());
         const auto gated_widths =
             !down && formats[f] == q::WeightType::kQ4_K
-                ? std::vector{1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 31, 32, 33, 64}
+                ? std::vector{1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                              12, 13, 14, 15, 16, 31, 32, 33, 64}
                 : std::vector{1, 2, 3, 4, 5, 6, 7, 8};
         for (int n : gated_widths) {
           CheckHip(hipMemcpy(batch, dirty.data(), dirty.size() * sizeof(float),
@@ -960,10 +963,16 @@ void CheckPairedMmq() {
 /// launch must equal one launch per token bit for bit, with and without
 /// caller-quantized rows, because a batched decode cycle and an isolated
 /// one must produce the same tokens.
-void CheckGatedDecodeShape() {
-  constexpr int experts = 32, rows = 640, cols = 2560, used = 10, tokens = 8;
+///
+/// Q4_K also takes 9..16 tokens (one Forward verification of up to 16
+/// rows, item 94, Flash-Next), from float rows and from caller-quantized
+/// rows, both with experts spread over the tokens and with every token on
+/// the same ten experts (groups of more than eight tokens per expert).
+void CheckGatedDecodeShape(bool shared_experts = false) {
+  constexpr int experts = 32, rows = 640, cols = 2560, used = 10, tokens = 16;
   for (const auto type :
        {q::WeightType::kQ4_K, q::WeightType::kQ5_K, q::WeightType::kQ8_0}) {
+    const int max_tokens = type == q::WeightType::kQ4_K ? tokens : 8;
     const auto make = [&](std::uint32_t seed) {
       return type == q::WeightType::kQ4_K ? MakeQ4K(experts, rows, cols, seed)
              : type == q::WeightType::kQ5_K
@@ -978,7 +987,8 @@ void CheckGatedDecodeShape() {
     std::vector<std::int32_t> ids(tokens * used);
     for (int t = 0; t < tokens; ++t)
       for (int j = 0; j < used; ++j)
-        ids[t * used + j] = (t * 3 + j * 7) % experts;
+        ids[t * used + j] = shared_experts ? (j * 3 + 1) % experts
+                                           : (t * 3 + j * 7) % experts;
     auto* wa = Upload(a.packed);
     auto* wb = Upload(b.packed);
     auto* dx = Upload(x);
@@ -993,10 +1003,23 @@ void CheckGatedDecodeShape() {
               experts, used, nullptr))
         throw std::runtime_error("single-token gated launch failed");
     const auto reference = Download(single, count);
-    for (int n = 2; n <= tokens; ++n) {
-      if (qwen4exp_mmq_moe_gated_vec(static_cast<int>(type), wa, wb, dx, di,
-                                     batch, rows, cols, n, experts, used,
-                                     nullptr))
+    void* dq = nullptr;
+    CheckHip(hipMalloc(&dq, qwen4exp_mmq_q8_1_bytes(tokens, cols)),
+             "gated decode Q8 input");
+    if (qwen4exp_mmq_quantize_q8_1(dx, dq, tokens, cols, nullptr) != 0)
+      throw std::runtime_error("gated decode quantization failed");
+    for (int launch = 0; launch < 2 * max_tokens; ++launch) {
+      const int n = launch % max_tokens + 1;
+      const bool preq = launch >= max_tokens;
+      if (n == 1 && !preq)
+        continue;
+      CheckHip(hipMemset(batch, 0xA5, count * sizeof(float)), "gated poison");
+      if (preq ? qwen4exp_mmq_moe_gated_vec_preq(
+                     static_cast<int>(type), wa, wb, dq, di, batch, rows, cols,
+                     n, experts, used, nullptr)
+               : qwen4exp_mmq_moe_gated_vec(static_cast<int>(type), wa, wb, dx,
+                                            di, batch, rows, cols, n, experts,
+                                            used, nullptr))
         throw std::runtime_error("multi-token gated launch failed");
       const auto out = Download(batch, count);
       if (std::memcmp(
@@ -1008,12 +1031,15 @@ void CheckGatedDecodeShape() {
         throw std::runtime_error(
             std::string(
                 "gated decode shape differs from single-token launches: ") +
-            TypeName(type) + " n=" + std::to_string(n) + " first index " +
-            std::to_string(i));
+            TypeName(type) + " n=" + std::to_string(n) +
+            (preq ? " preq" : "") + (shared_experts ? " shared" : "") +
+            " first index " + std::to_string(i));
       }
     }
-    std::cout << TypeName(type) << " gated 640x2560 top-10: 2..8 tokens equal "
-              << "per-token launches\n";
+    std::cout << TypeName(type) << " gated 640x2560 top-10"
+              << (shared_experts ? " (shared experts)" : "") << ": 1.."
+              << max_tokens << " tokens equal per-token launches\n";
+    CheckHip(hipFree(dq), "gated decode Q8 input free");
     for (void* p : {static_cast<void*>(wa), static_cast<void*>(wb),
                     static_cast<void*>(dx), static_cast<void*>(di),
                     static_cast<void*>(single), static_cast<void*>(batch)})
@@ -1637,6 +1663,7 @@ bool CheckFusedDownInput() {
 int main() {
   try {
     CheckGatedDecodeShape();
+    CheckGatedDecodeShape(true);
     CheckQ6KHeadWidths();
     CheckGatedWideShape();
     bool routes = true;
