@@ -1533,6 +1533,10 @@ private:
   mutable const float* head_last_x_{nullptr};
   mutable float* head_last_out_{nullptr};
   mutable std::uint32_t head_last_rows_{0};
+  /// The latest head call's row where the selected session's chain starts:
+  /// SelectBatchLogits' offset, 0 after Forward (a 9-16-row verification
+  /// included, whose rows stay selected in the session scratch).
+  mutable std::uint32_t head_first_row_{0};
   /// The model geometry allows the wide mixer route (see Combine).
   bool wide_mixer_{false};
   /// Set by Moe when its epilogue is left for the combine that follows.

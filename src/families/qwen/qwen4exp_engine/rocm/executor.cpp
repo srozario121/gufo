@@ -1645,11 +1645,7 @@ bool Executor::ResolveDeferredHeadRows(std::uint32_t from, std::uint32_t rows,
     return true;
   const std::uint32_t vocab = config().vocab_size;
   // This session's chain starts where SelectBatchLogits put it.
-  const std::uint32_t first =
-      selected_logits_ != nullptr && batch_logits_ != nullptr
-          ? static_cast<std::uint32_t>((selected_logits_ - batch_logits_) /
-                                       vocab)
-          : 0;
+  const std::uint32_t first = head_first_row_;
   if (first + rows > head_last_rows_) {
     AssignError(error_msg, "deferred head rows outside the last head call");
     return false;
@@ -1721,11 +1717,7 @@ void Executor::RecordHeadChain(std::uint32_t rows, std::uint32_t keep) const {
     return;
   // A batched decode's head call carried every session's rows; this session's
   // chain starts where SelectBatchLogits put it.
-  const std::uint32_t first =
-      selected_logits_ != nullptr && batch_logits_ != nullptr
-          ? static_cast<std::uint32_t>((selected_logits_ - batch_logits_) /
-                                       config().vocab_size)
-          : 0;
+  const std::uint32_t first = head_first_row_;
   if (first + rows > kHeadTrimMaxRows)
     return;
   HeadRecordChain(head_flags2_ != nullptr ? head_flags2_ : head_flags_,

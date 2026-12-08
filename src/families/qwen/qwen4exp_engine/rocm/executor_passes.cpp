@@ -131,6 +131,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       head_mode > kHeadChainLazy)
     head_mode = kHeadChainInline;
   head_lazy_ = head_mode == kHeadChainLazy;
+  head_first_row_ = 0;
   PrefillPhase phase(mode == ForwardMode::kPrefill);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
@@ -524,6 +525,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   const auto deferred = res_deferred_;
   const auto shexp_half = shexp_half_ready_;
   const auto selected = selected_logits_;
+  const auto head_first_row = head_first_row_;
   const auto wide_rows = wide_rows_;
   const auto prefetch_next = prefetch_next_;
   // A decode's Forward clears both on return.
@@ -618,6 +620,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   res_deferred_ = deferred;
   shexp_half_ready_ = shexp_half;
   selected_logits_ = selected;
+  head_first_row_ = head_first_row;
   wide_rows_ = wide_rows;
   prefetch_next_ = prefetch_next;
   routed_max_rows_ = routed_max_rows;
