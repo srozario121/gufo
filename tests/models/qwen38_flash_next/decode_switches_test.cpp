@@ -1,5 +1,5 @@
-// GUFO_DISABLE_DECODE_GRAPHS / GUFO_DISABLE_DECODE_OVERLAP
-// (decode_switches.hpp): unset, empty and "0" are off, "1" is on, any other
+// GUFO_DISABLE_DECODE_GRAPHS / GUFO_DISABLE_DECODE_OVERLAP /
+// GUFO_DISABLE_WIDE16 (decode_switches.hpp): unset, empty and "0" are off, "1" is on, any other
 // value is refused by name, and the startup line states what took effect.
 #include "src/families/qwen/qwen4exp_engine/decode_switches.hpp"
 
@@ -89,20 +89,61 @@ void TestEnvironment() {
   unsetenv(overlap);
 }
 
+// GUFO_DISABLE_WIDE16 parses independently of the other two, and a refused
+// value names it.
+void TestWide16() {
+  const char* wide16 = q::kDisableWide16Env;
+  Expect(std::string(wide16) == "GUFO_DISABLE_WIDE16", "the wide16 name");
+  unsetenv(q::kDisableDecodeGraphsEnv);
+  unsetenv(q::kDisableDecodeOverlapEnv);
+  struct Case {
+    const char* value;
+    bool ok, disable;
+  };
+  for (const Case& c : {Case{nullptr, true, false}, Case{"", true, false},
+                        Case{"0", true, false}, Case{"1", true, true},
+                        Case{"true", false, false}, Case{"16", false, false}}) {
+    Set(wide16, c.value);
+    const std::string label =
+        std::string("wide16=") + (c.value ? c.value : "<unset>");
+    q::DecodeSwitches s{.disable_graphs = true,
+                        .disable_overlap = true,
+                        .disable_wide16 = !c.disable};
+    std::string error;
+    const bool ok = q::DecodeSwitchesFromEnvironment(&s, &error);
+    Expect(ok == c.ok, label + ": accepted as expected");
+    if (ok) {
+      Expect(s.disable_wide16 == c.disable && !s.disable_graphs &&
+                 !s.disable_overlap,
+             label + ": parsed switches");
+    } else {
+      Expect(s.disable_graphs && s.disable_overlap &&
+                 s.disable_wide16 == !c.disable,
+             label + ": switches unchanged on refusal");
+      Expect(Has(error, wide16), label + ": the error names it: " + error);
+    }
+  }
+  unsetenv(wide16);
+}
+
 void TestLine() {
   const auto off = q::DecodeSwitchesLine({}, true, true);
   Expect(off.rfind("[decode-switches] ", 0) == 0, "the line's tag");
   Expect(Has(off, "GUFO_DISABLE_DECODE_GRAPHS=0") &&
              Has(off, "GUFO_DISABLE_DECODE_OVERLAP=0") &&
-             Has(off, "use graphs") && Has(off, "calibrated on, used on"),
-         "both off: " + off);
+             Has(off, "use graphs") && Has(off, "calibrated on, used on") &&
+             Has(off, "GUFO_DISABLE_WIDE16=0") && Has(off, "one Forward pass"),
+         "all off: " + off);
   Expect(off.find('\n') == std::string::npos, "one line");
   const auto on = q::DecodeSwitchesLine(
-      {.disable_graphs = true, .disable_overlap = true}, true, false);
+      {.disable_graphs = true, .disable_overlap = true, .disable_wide16 = true},
+      true, false);
   Expect(Has(on, "GUFO_DISABLE_DECODE_GRAPHS=1") &&
              Has(on, "GUFO_DISABLE_DECODE_OVERLAP=1") &&
-             Has(on, "run eagerly") && Has(on, "calibrated on, used off"),
-         "both on: " + on);
+             Has(on, "run eagerly") && Has(on, "calibrated on, used off") &&
+             Has(on, "GUFO_DISABLE_WIDE16=1") && Has(on, "runs ForwardWide"),
+         "all on: " + on);
+  Expect(on.find('\n') == std::string::npos, "one line, all on");
 }
 
 }  // namespace
@@ -110,6 +151,7 @@ void TestLine() {
 int main() {
   TestParse();
   TestEnvironment();
+  TestWide16();
   TestLine();
   if (failures != 0) {
     std::cerr << failures << " decode switch check(s) failed\n";

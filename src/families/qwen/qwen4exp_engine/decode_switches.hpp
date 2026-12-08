@@ -21,15 +21,22 @@ namespace gufo::models::qwen4exp {
 /// stream (no side-stream fork inside a capture). Create still calibrates the
 /// overlap, so startup runs the same passes; only the chosen layout is forced
 /// serial. Wide and prefill passes, never captured, keep their overlap.
+/// GUFO_DISABLE_WIDE16=1: verification chains of 9-16 rows go back to
+/// today's route (item 94, the 9-row jump): Executor::ForwardWide, eager,
+/// with the eight-row Forward width; Forward then takes at most eight
+/// verification rows and allocates its scratch for eight. Unset or "0",
+/// Forward verifies up to 16 rows in one pass (Executor::kWide16Rows).
 struct DecodeSwitches {
   bool disable_graphs{false};
   bool disable_overlap{false};
+  bool disable_wide16{false};
 };
 
 inline constexpr const char* kDisableDecodeGraphsEnv =
     "GUFO_DISABLE_DECODE_GRAPHS";
 inline constexpr const char* kDisableDecodeOverlapEnv =
     "GUFO_DISABLE_DECODE_OVERLAP";
+inline constexpr const char* kDisableWide16Env = "GUFO_DISABLE_WIDE16";
 
 /// Unset, empty or "0" is off and "1" is on. Any other value is refused
 /// (nullopt): a mistyped switch must not run silently as the control.
@@ -45,21 +52,25 @@ inline constexpr const char* kDisableDecodeOverlapEnv =
   return std::nullopt;
 }
 
-/// Reads both switches. On a refused value returns false and names it in
+/// Reads every switch. On a refused value returns false and names it in
 /// *error; *switches is then unchanged.
 [[nodiscard]] inline bool DecodeSwitchesFromEnvironment(
     DecodeSwitches* switches, std::string* error) {
   const auto graphs = ParseDecodeSwitch(std::getenv(kDisableDecodeGraphsEnv));
   const auto overlap = ParseDecodeSwitch(std::getenv(kDisableDecodeOverlapEnv));
+  const auto wide16 = ParseDecodeSwitch(std::getenv(kDisableWide16Env));
   const char* refused = !graphs    ? kDisableDecodeGraphsEnv
                         : !overlap ? kDisableDecodeOverlapEnv
+                        : !wide16  ? kDisableWide16Env
                                    : nullptr;
   if (refused != nullptr) {
     if (error != nullptr)
       *error = std::string(refused) + " must be unset, \"0\" or \"1\"";
     return false;
   }
-  *switches = {.disable_graphs = *graphs, .disable_overlap = *overlap};
+  *switches = {.disable_graphs = *graphs,
+               .disable_overlap = *overlap,
+               .disable_wide16 = *wide16};
   return true;
 }
 
@@ -78,7 +89,11 @@ inline constexpr const char* kDisableDecodeOverlapEnv =
   line += calibrated ? "on" : "off";
   line += ", used ";
   line += overlap ? "on" : "off";
-  line += ")";
+  line += "), ";
+  line += kDisableWide16Env;
+  line += switches.disable_wide16
+              ? "=1 (9-16-row verification runs ForwardWide)"
+              : "=0 (9-16-row verification runs in one Forward pass)";
   return line;
 }
 
