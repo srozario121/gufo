@@ -271,6 +271,12 @@ add_test(NAME qwen4exp.wide_verification_wide16_off
 set_tests_properties(qwen4exp.wide_verification_wide16_off PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151"
   ENVIRONMENT "GUFO_DISABLE_WIDE16=1")
+# A 9-16-row verification on the lazy trimmed head (Flash-Next's trim) after
+# a batched decode resolves its deferred rows exactly (item 94.22).
+add_test(NAME qwen4exp.lazy_head_after_batch
+  COMMAND qwen4exp_wide_verification_test --lazy-head-only)
+set_tests_properties(qwen4exp.lazy_head_after_batch PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
 # The rope phase and RMS checks compare against the scalar CPU oracle.
 target_link_libraries(qwen4exp_attention_ops_test PRIVATE
   gufo_qwen_qwen4exp_reference)
