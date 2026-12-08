@@ -866,19 +866,37 @@ void mul_mat_vec_q4k_dense_dispatch(const void* weights,
 // Q6_K dense projection (an output head kept in its GGUF format) of 1..8
 // rows: one wave per weight row, upstream's vec_dot_q6_K_q8_1 per lane and
 // one 32-lane reduction per input, so a row's logits do not depend on the
-// batch width.
+// batch width, on how many weight rows the launch has, or on which of them it
+// reads. The trimmed head (head_trim.hpp) projects a compact copy of the head
+// through it, and its fallback re-reads rows of the full head: `row_ids`
+// (null: block b reads row b) names the weight row block b reads, `flags`
+// (null: every input) the inputs whose outputs are written (a launch with no
+// flagged input returns at once), and output row r of input j lands at
+// output[j * stride_out + r].
 template<int ncols_dst>
 __launch_bounds__(32, 1) static __global__
     void mul_mat_vec_q6k_dense(const void* __restrict__ weights,
                                const block_q8_1* __restrict__ input,
                                float* __restrict__ output,
-                               const uint32_t ncols_x, const uint32_t nrows_x,
-                               const uint32_t stride_col_y) {
+                               const uint32_t ncols_x,
+                               const uint32_t stride_out,
+                               const uint32_t stride_col_y,
+                               const int32_t* __restrict__ row_ids,
+                               const int32_t* __restrict__ flags) {
   constexpr int qi = QI6_K;
   constexpr int vdr = VDR_Q6_K_Q8_1_MMVQ;
   constexpr int blocks_per_iter = vdr * 32 / qi;
+  if (flags != nullptr) {
+    bool any = false;
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j)
+      any = any || flags[j] != 0;
+    if (!any)
+      return;
+  }
   const int lane = threadIdx.x;
-  const int row = blockIdx.x;
+  const int row = row_ids != nullptr ? row_ids[blockIdx.x]
+                                     : static_cast<int>(blockIdx.x);
   const int blocks_per_row = ncols_x / QK_K;
   const int row_offset = row * blocks_per_row;
   const int kqs = vdr * (lane % (qi / vdr));
@@ -926,39 +944,43 @@ __launch_bounds__(32, 1) static __global__
 #pragma unroll
   for (int j = 0; j < ncols_dst; ++j) {
     sum[j] = warp_reduce_sum<32>(sum[j]);
-    if (lane == 0)
-      output[j * nrows_x + row] = sum[j];
+    if (lane == 0 && (flags == nullptr || flags[j] != 0))
+      output[static_cast<size_t>(j) * stride_out + row] = sum[j];
   }
 }
 
 template<int tokens>
 static void launch_q6k(const void* weights, const block_q8_1* input,
-                       float* output, int k, int rows, int input_stride,
-                       hipStream_t stream) {
-  if (tokens > 1) {
-    mul_mat_vec_q6k_dense<tokens><<<rows, 32, 0, stream>>>(
-        weights, input, output, k, rows, input_stride);
-  } else {
-    mul_mat_vec_q6k_dense<1><<<rows, 32, 0, stream>>>(weights, input, output,
-                                                      k, rows, input_stride);
-  }
+                       float* output, int k, int rows, int stride_out,
+                       int input_stride, const int32_t* row_ids,
+                       const int32_t* flags, hipStream_t stream) {
+  mul_mat_vec_q6k_dense<tokens><<<rows, 32, 0, stream>>>(
+      weights, input, output, k, stride_out, input_stride, row_ids, flags);
 }
 
 void mul_mat_vec_q6k_dense_dispatch(const void* weights,
                                     const block_q8_1* input, float* output,
                                     int k, int rows, int tokens,
-                                    int input_stride, hipStream_t stream) {
+                                    int input_stride, hipStream_t stream,
+                                    int stride_out, const int32_t* row_ids,
+                                    const int32_t* flags) {
   GGML_ASSERT(k % QK_K == 0 && rows > 0 && tokens >= 1 && tokens <= 8);
+  if (stride_out <= 0)
+    stride_out = rows;
+#define Q4N_Q6K(n) \
+  launch_q6k<n>(weights, input, output, k, rows, stride_out, input_stride, \
+                row_ids, flags, stream)
   switch (tokens) {
-    case 1: launch_q6k<1>(weights, input, output, k, rows, input_stride, stream); break;
-    case 2: launch_q6k<2>(weights, input, output, k, rows, input_stride, stream); break;
-    case 3: launch_q6k<3>(weights, input, output, k, rows, input_stride, stream); break;
-    case 4: launch_q6k<4>(weights, input, output, k, rows, input_stride, stream); break;
-    case 5: launch_q6k<5>(weights, input, output, k, rows, input_stride, stream); break;
-    case 6: launch_q6k<6>(weights, input, output, k, rows, input_stride, stream); break;
-    case 7: launch_q6k<7>(weights, input, output, k, rows, input_stride, stream); break;
-    default: launch_q6k<8>(weights, input, output, k, rows, input_stride, stream); break;
+    case 1: Q4N_Q6K(1); break;
+    case 2: Q4N_Q6K(2); break;
+    case 3: Q4N_Q6K(3); break;
+    case 4: Q4N_Q6K(4); break;
+    case 5: Q4N_Q6K(5); break;
+    case 6: Q4N_Q6K(6); break;
+    case 7: Q4N_Q6K(7); break;
+    default: Q4N_Q6K(8); break;
   }
+#undef Q4N_Q6K
 }
 
 // The ordered unsigned image of a float: larger floats map to larger words,

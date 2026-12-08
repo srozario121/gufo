@@ -21,3 +21,9 @@ under `tests/models/qwen4_35b_a3b/` plus the AR/MTP session replay.
 The routed GEMM test compares supported formats against a floating-point
 reference and checks the paired adapter against two separate projections.
 Build and validate through Nix as described in `AGENTS.md`.
+
+Gufo additions: `mul_mat_vec_q6k_dense` (the Q6_K output head) also serves the
+trimmed head (`head_trim.hpp`) through `q4n_mmq_q6_K_dense_vec_rows`: a launch
+may read chosen weight rows, write only flagged inputs and use its own output
+stride, with each row's arithmetic unchanged, so a row scores bit-identically
+whichever rows a launch reads.

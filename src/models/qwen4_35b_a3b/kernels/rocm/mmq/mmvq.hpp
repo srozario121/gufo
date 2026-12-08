@@ -40,10 +40,15 @@ void mul_mat_vec_q4k_dense_dispatch(const void* weights,
                                     const block_q8_1* input, float* output,
                                     int k, int rows, int tokens,
                                     int input_stride, hipStream_t stream);
+// `stride_out` <= 0 is `rows`; see mul_mat_vec_q6k_dense for `row_ids` and
+// `flags`.
 void mul_mat_vec_q6k_dense_dispatch(const void* weights,
                                     const block_q8_1* input, float* output,
                                     int k, int rows, int tokens,
-                                    int input_stride, hipStream_t stream);
+                                    int input_stride, hipStream_t stream,
+                                    int stride_out = 0,
+                                    const int32_t* row_ids = nullptr,
+                                    const int32_t* flags = nullptr);
 void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
                              const block_q8_1* input, const int32_t* ids, float* output,
                              int k, int rows, int tokens, int experts_used,
