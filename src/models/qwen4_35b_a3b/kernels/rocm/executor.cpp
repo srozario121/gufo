@@ -2477,13 +2477,20 @@ bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
   return true;
 }
 
-bool Executor::HeadQ6KRows(const DeviceTensor& w, const float* x, float* out,
-                           std::uint32_t n_tokens, std::uint32_t stride_out,
-                           const std::int32_t* row_ids, std::uint32_t n_rows,
-                           const std::int32_t* flags,
-                           std::string* error_msg) const {
-  // HeadQ6K's chunks, quantization and kernel; only the rows, the output
+bool Executor::HeadRows(const DeviceTensor& w, const float* x, float* out,
+                        std::uint32_t n_tokens, std::uint32_t stride_out,
+                        const std::int32_t* row_ids, std::uint32_t n_rows,
+                        const std::int32_t* flags,
+                        std::string* error_msg) const {
+  // HeadQ6K's chunks and quantization, and the kernel the full head of this
+  // format runs at these widths (Q6_K: HeadQ6K's at any width; Q8_0: the
+  // vector GEMV of Dense, at most kVecBatch rows); only the rows, the output
   // stride and the flagged inputs differ.
+  const bool q8 = w.type == GgmlType::kQ8_0;
+  if ((!q8 && w.type != GgmlType::kQ6_K) || (q8 && n_tokens > kVecBatch)) {
+    AssignError(error_msg, "trimmed head rows: unsupported format or width");
+    return false;
+  }
   constexpr std::uint32_t kRows = 8;
   for (std::uint32_t r0 = 0; r0 < n_tokens; r0 += kRows) {
     const std::uint32_t rows = std::min(kRows, n_tokens - r0);
@@ -2502,12 +2509,19 @@ bool Executor::HeadQ6KRows(const DeviceTensor& w, const float* x, float* out,
       }
       input = slot;
     }
-    if (q4n_mmq_q6_K_dense_vec_rows(
-            w.data, input, out + static_cast<std::size_t>(r0) * stride_out,
-            static_cast<int>(n_rows), static_cast<int>(rows),
-            static_cast<int>(w.cols), static_cast<int>(stride_out), row_ids,
-            flags != nullptr ? flags + r0 : nullptr, stream_) != 0) {
-      AssignError(error_msg, "Q6_K trimmed head projection failed");
+    float* const dst = out + static_cast<std::size_t>(r0) * stride_out;
+    const std::int32_t* const chunk_flags =
+        flags != nullptr ? flags + r0 : nullptr;
+    if ((q8 ? q4n_mmq_q8_0_dense_vec_rows(
+                  w.data, input, dst, static_cast<int>(n_rows),
+                  static_cast<int>(rows), static_cast<int>(w.cols),
+                  static_cast<int>(stride_out), row_ids, chunk_flags, stream_)
+            : q4n_mmq_q6_K_dense_vec_rows(
+                  w.data, input, dst, static_cast<int>(n_rows),
+                  static_cast<int>(rows), static_cast<int>(w.cols),
+                  static_cast<int>(stride_out), row_ids, chunk_flags,
+                  stream_)) != 0) {
+      AssignError(error_msg, "trimmed head projection failed");
       return false;
     }
   }
@@ -2519,14 +2533,18 @@ bool Executor::TargetHead(const float* x, float* out, std::uint32_t rows,
                           std::string* error_msg) const {
   const DeviceTensor& full = model_->output();
   const auto* trim = model_->head_trim();
+  // A Q8_0 head's full projection changes kernels past kVecBatch rows (and in
+  // prefill): those calls keep the full head, so a trimmed row always scores
+  // as the full head does at the same width.
+  const bool q8 = trim != nullptr && trim->head.type == GgmlType::kQ8_0;
   if (trim == nullptr || head_compact_ == nullptr || rows == 0 ||
-      rows > kHeadTrimMaxRows)
+      rows > kHeadTrimMaxRows || (q8 && MatrixRows(rows)))
     return batch ? DenseBatch(full, x, out, rows, error_msg)
                  : Dense(full, x, out, rows, error_msg);
   const std::uint32_t vocab = full.rows;
   const std::uint32_t stride = trim->head.rows;
-  if (!HeadQ6KRows(trim->head, x, head_compact_, rows, stride, nullptr, stride,
-                   nullptr, error_msg))
+  if (!HeadRows(trim->head, x, head_compact_, rows, stride, nullptr, stride,
+                nullptr, error_msg))
     return false;
   ExpandHeadLogits(head_compact_, trim->inverse, out, rows, vocab, stride,
                    stream_);
@@ -2540,15 +2558,16 @@ bool Executor::TargetHead(const float* x, float* out, std::uint32_t rows,
     if (discard)
       HeadChainDiscard(head_argmax_, chain_tokens, head_flags_, rows, stream_);
     HeadCountFullRead(head_flags_, rows, head_counters_, stream_);
-    // The flagged rows re-read the full Q6_K head: every row, or only the
-    // rows the compact copy did not score (their scored values are already
-    // the full head's, bit for bit). An unflagged launch returns at once.
-    const DeviceTensor& q6k = model_->output_q6k();
+    // The flagged rows re-read the full head the compact copy came from
+    // (DeviceModel::head_trim_source): every row, or only the rows the compact
+    // copy did not score (their scored values are already the full head's,
+    // bit for bit). An unflagged launch returns at once.
+    const DeviceTensor& source = model_->head_trim_source();
     if (!(trim->skip_scored
-              ? HeadQ6KRows(q6k, x, out, rows, vocab, trim->unscored,
-                            trim->n_unscored, head_flags_, error_msg)
-              : HeadQ6KRows(q6k, x, out, rows, vocab, nullptr, vocab,
-                            head_flags_, error_msg)))
+              ? HeadRows(source, x, out, rows, vocab, trim->unscored,
+                         trim->n_unscored, head_flags_, error_msg)
+              : HeadRows(source, x, out, rows, vocab, nullptr, vocab,
+                         head_flags_, error_msg)))
       return false;
   }
   return Check(hipGetLastError(), "trimmed head", error_msg);

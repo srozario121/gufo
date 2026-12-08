@@ -784,14 +784,15 @@ private:
   /// per launch: every head row takes this one route at any batch width.
   bool HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
                std::string* error_msg) const;
-  /// HeadQ6K over `n_rows` rows of the Q6_K matrix `w` (rows `row_ids`, or
-  /// the first n_rows), input j's row r written at out[j * stride_out + r];
-  /// with `flags`, only the inputs whose flag is set
-  /// (q4n_mmq_q6_K_dense_vec_rows). A row's value is HeadQ6K's.
-  bool HeadQ6KRows(const DeviceTensor& w, const float* x, float* out,
-                   std::uint32_t n_tokens, std::uint32_t stride_out,
-                   const std::int32_t* row_ids, std::uint32_t n_rows,
-                   const std::int32_t* flags, std::string* error_msg) const;
+  /// The output head's own kernel over `n_rows` rows of `w` (Q6_K: HeadQ6K's,
+  /// any width; Q8_0: Dense's vector GEMV, at most 8 rows), rows `row_ids`
+  /// or the first n_rows, input j's row r written at out[j * stride_out +
+  /// r]; with `flags`, only the inputs whose flag is set
+  /// (q4n_mmq_q6_K_dense_vec_rows, q4n_mmq_q8_0_dense_vec_rows).
+  bool HeadRows(const DeviceTensor& w, const float* x, float* out,
+                std::uint32_t n_tokens, std::uint32_t stride_out,
+                const std::int32_t* row_ids, std::uint32_t n_rows,
+                const std::int32_t* flags, std::string* error_msg) const;
   /// The target output head for `rows` rows of x into full-vocabulary logits:
   /// the full head, or with a trimmed head (DeviceModel::head_trim) the
   /// compact rows, the expansion, and the full-head fallback of the rows

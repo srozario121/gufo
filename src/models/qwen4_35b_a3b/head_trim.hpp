@@ -14,8 +14,9 @@ namespace gufo::models::qwen4_35b_a3b {
 
 /// Trimmed target output head (--vocab-trim-set), the Qwen4 port of the
 /// Flash-Next extension's head trim. The target head scores only the rows of a
-/// token-ID set, gathered once at load into a compact device copy of the Q6_K
-/// head the executor projects (DeviceModel::output_q6k). Every other token is
+/// token-ID set, gathered once at load into a compact device copy of the head
+/// the executor projects (DeviceModel::head_trim_source: the Q6_K head of
+/// UD-Q4_K_XL, or the Q8_0 head of UD-Q8_K_XL). Every other token is
 /// "not a candidate" (logit -infinity) for the argmax, the sampler, penalties
 /// and logit_bias. When the best probability over the scored rows is below a
 /// threshold, that row re-runs the full head, so its token is chosen over the
@@ -23,8 +24,10 @@ namespace gufo::models::qwen4_35b_a3b {
 /// the target head is trimmed.
 ///
 /// A scored row's logits are bit-identical to the full head's: the compact
-/// copy holds the same Q6_K bytes and the projection computes each weight row
-/// on its own (one wave per row, mul_mat_vec_q6k_dense). The trim is still not
+/// copy holds the same bytes and the projection computes each weight row on
+/// its own (one wave per row: mul_mat_vec_q6k_dense, or for Q8_0 the vector
+/// GEMV the full head runs at up to eight rows; wider Q8_0 calls keep the full
+/// head). The trim is still not
 /// lossless: a confident winner outside the set is not caught by the fallback.
 inline constexpr float kHeadTrimDefaultThreshold = 0.5F;
 

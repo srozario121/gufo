@@ -177,7 +177,7 @@ public:
   /// output_q6k() in a compact copy, and the maps beside it. Only the target
   /// head reads it; the MTP draft keeps its own tables.
   struct HeadTrim {
-    DeviceTensor head;                      ///< Q6_K, rows = padded rows
+    DeviceTensor head;  ///< head_trim_source()'s format, rows = padded rows
     const std::int32_t* inverse{nullptr};   ///< device, token -> row or -1
     const std::int32_t* ids{nullptr};       ///< device, row -> token
     const std::int32_t* unscored{nullptr};  ///< device, skip-scored list
@@ -187,12 +187,13 @@ public:
     bool discard_aware{false};    ///< --vocab-trim-discard-aware
     bool skip_scored{false};      ///< --vocab-trim-fallback-skip-scored
   };
-  /// Copies output_q6k() rows `ids` (ascending token IDs; `padded_rows` >=
-  /// their count) into a compact device copy, row ranges at a time, and keeps
-  /// `inverse` (one entry per output row, -1 for a row that is not scored)
-  /// beside it; with `skip_scored` also the unscored token list the fallback
-  /// reads. Needs the Q6_K output head the executor projects (HeadQ6K): the
-  /// compact rows then score bit-identically to the full head.
+  /// Copies head_trim_source() rows `ids` (ascending token IDs; `padded_rows`
+  /// >= their count) into a compact device copy, row ranges at a time, and
+  /// keeps `inverse` (one entry per output row, -1 for a row that is not
+  /// scored) beside it; with `skip_scored` also the unscored token list the
+  /// fallback reads. Needs the Q6_K head the executor projects (HeadQ6K), or
+  /// a Q8_0 output head (UD-Q8_K_XL) in its GGUF rows: the compact rows then
+  /// score bit-identically to the full head through the same kernel.
   [[nodiscard]] bool SetHeadTrim(std::span<const std::int32_t> ids,
                                  std::span<const std::int32_t> inverse,
                                  std::uint32_t padded_rows, float threshold,
@@ -200,6 +201,11 @@ public:
                                  std::string* error_msg);
   [[nodiscard]] const HeadTrim* head_trim() const noexcept {
     return head_trim_.head.empty() ? nullptr : &head_trim_;
+  }
+  /// The full head the trimmed head copies and falls back to: the Q6_K head
+  /// when the artifact stores one (output_q6k), else the Q8_0 output().
+  [[nodiscard]] const DeviceTensor& head_trim_source() const noexcept {
+    return output_q6k_.empty() ? output_ : output_q6k_;
   }
   const DeviceMixer& hc_head() const noexcept { return hc_head_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }

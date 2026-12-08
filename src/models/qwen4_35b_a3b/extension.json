@@ -102,7 +102,7 @@
       "providers": [
         "qwen4-35b-a3b-q4"
       ],
-      "help": "Token-ID list (one decimal ID per line) the target output head scores instead of every row; the special and stop tokens are always added. Only the target head is trimmed (the MTP draft keeps its own tables); needs the Q6_K output head of UD-Q4_K_XL"
+      "help": "Token-ID list (one decimal ID per line) the target output head scores instead of every row; the special and stop tokens are always added. Only the target head is trimmed (the MTP draft keeps its own tables); needs a Q6_K (UD-Q4_K_XL) or Q8_0 (UD-Q8_K_XL) output head"
     },
     {
       "name": "--vocab-trim-fallback-threshold",

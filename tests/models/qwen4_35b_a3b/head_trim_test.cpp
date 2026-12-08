@@ -34,44 +34,60 @@ constexpr std::int32_t kToolCall = 248058;
 constexpr std::int32_t kToolCallEnd = 248059;
 constexpr std::int32_t kImEnd = 248046;
 
-// Q6_K: 256 values per 210-byte block (ql 128, qh 64, scales 16, d f16).
-constexpr std::size_t kQ6KBlock = 210;
-constexpr std::size_t kCols = 512;  // two blocks per row
-constexpr std::size_t kRowBytes = kCols / 256 * kQ6KBlock;
+constexpr std::size_t kCols = 512;
 
-// A SYNTHETIC Q6_K head, test data only: random codes and scales, and a small
+// The two head formats the trim reads in their GGUF rows: Q6_K (UD-Q4_K_XL;
+// 256 values per 210-byte block: ql 128, qh 64, scales 16, d f16 at 208) and
+// Q8_0 (UD-Q8_K_XL; 32 values per 34-byte block: d f16 at 0, then 32 int8).
+struct HeadFormat {
+  const char* name;
+  std::size_t block_values;
+  std::size_t block_bytes;
+  std::size_t scale_offset;
+  void (*dequantize)(const void*, float*, std::size_t);
+  [[nodiscard]] std::size_t RowBytes() const {
+    return kCols / block_values * block_bytes;
+  }
+};
+const HeadFormat kQ6K{"Q6_K", 256, 210, 208, gufo::quant::DequantizeQ6_K};
+const HeadFormat kQ8_0{"Q8_0", 32, 34, 0, gufo::quant::DequantizeQ8_0};
+
+// A SYNTHETIC head, test data only: random codes and scales, and a small
 // finite f16 block scale.
-std::vector<std::uint8_t> SyntheticQ6KHead(std::uint32_t rows,
-                                           std::uint32_t seed) {
+std::vector<std::uint8_t> SyntheticHead(const HeadFormat& f,
+                                        std::uint32_t rows,
+                                        std::uint32_t seed) {
   std::mt19937 rng(seed);
   std::uniform_int_distribution<int> byte(0, 255);
-  std::vector<std::uint8_t> head(std::size_t{rows} * kRowBytes);
+  std::vector<std::uint8_t> head(std::size_t{rows} * f.RowBytes());
   for (auto& b : head)
     b = static_cast<std::uint8_t>(byte(rng));
-  for (std::size_t block = 0; block < head.size() / kQ6KBlock; ++block) {
+  for (std::size_t block = 0; block < head.size() / f.block_bytes; ++block) {
     // d = 2^-10 * (1 + mantissa/1024): exponent field 5 (biased 15).
     const std::uint16_t d =
         static_cast<std::uint16_t>((5u << 10) | (byte(rng) << 2));
-    std::memcpy(head.data() + block * kQ6KBlock + 208, &d, sizeof(d));
+    std::memcpy(head.data() + block * f.block_bytes + f.scale_offset, &d,
+                sizeof(d));
   }
   return head;
 }
 
 // The scalar oracle of one head row: dequantize, then a double-precision dot.
-float RowDot(const std::uint8_t* row, std::span<const float> x) {
+float RowDot(const HeadFormat& f, const std::uint8_t* row,
+             std::span<const float> x) {
   std::array<float, kCols> w{};
-  gufo::quant::DequantizeQ6_K(row, w.data(), kCols);
+  f.dequantize(row, w.data(), kCols);
   double acc = 0.0;
   for (std::size_t i = 0; i < kCols; ++i)
     acc += static_cast<double>(w[i]) * x[i];
   return static_cast<float>(acc);
 }
 
-std::vector<float> Project(const std::uint8_t* head, std::uint32_t rows,
-                           std::span<const float> x) {
+std::vector<float> Project(const HeadFormat& f, const std::uint8_t* head,
+                           std::uint32_t rows, std::span<const float> x) {
   std::vector<float> out(rows);
   for (std::uint32_t r = 0; r < rows; ++r)
-    out[r] = RowDot(head + std::size_t{r} * kRowBytes, x);
+    out[r] = RowDot(f, head + std::size_t{r} * f.RowBytes(), x);
   return out;
 }
 
@@ -126,9 +142,10 @@ void CheckControlTokensAlwaysScored() {
 // The runs cover the set exactly, and the gathered compact head projects to
 // the same bits as the full head on every scored row; expanded logits are
 // -infinity elsewhere.
-void CheckCompactRowsBitIdentical() {
+void CheckCompactRowsBitIdentical(const HeadFormat& f) {
   constexpr std::uint32_t kRows = 3000;
-  const auto head = SyntheticQ6KHead(kRows, 1);
+  const std::size_t kRowBytes = f.RowBytes();
+  const auto head = SyntheticHead(f, kRows, 1);
   std::vector<std::int32_t> set;
   std::mt19937 rng(7);
   for (std::int32_t id = 0; id < static_cast<std::int32_t>(kRows); ++id)
@@ -155,13 +172,18 @@ void CheckCompactRowsBitIdentical() {
   for (std::size_t r = plan.ids.size(); r < plan.padded_rows; ++r)
     for (std::size_t b = 0; b < kRowBytes; ++b)
       Require(compact[r * kRowBytes + b] == 0, "padding rows are zero");
+  Require(kRowBytes == (f.block_bytes == 34 ? 544u : 420u),
+          "the row size of the format (Q8_0 2048 wide: 2176 B, Q6_K 1680 B)");
 
   std::vector<float> x(kCols);
   std::normal_distribution<float> normal(0.0F, 1.0F);
   for (auto& v : x)
     v = normal(rng);
-  const auto full = Project(head.data(), kRows, x);
-  const auto scored = Project(compact.data(), plan.padded_rows, x);
+  const auto full = Project(f, head.data(), kRows, x);
+  const auto scored = Project(f, compact.data(), plan.padded_rows, x);
+  Require(std::any_of(full.begin(), full.end(),
+                      [](float v) { return v != 0.0F; }),
+          "the synthetic head projects to non-zero logits");
   std::vector<float> expanded(kRows);
   q4::HeadTrimExpand(scored, plan.inverse, expanded);
   for (std::uint32_t id = 0; id < kRows; ++id) {
@@ -253,7 +275,8 @@ int main() {
   try {
     CheckPlan();
     CheckControlTokensAlwaysScored();
-    CheckCompactRowsBitIdentical();
+    CheckCompactRowsBitIdentical(kQ6K);
+    CheckCompactRowsBitIdentical(kQ8_0);
     CheckThreshold();
     CheckDiscardAware();
     CheckSkipScored();

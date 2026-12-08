@@ -827,12 +827,14 @@ bool DeviceModel::SetHeadTrim(std::span<const std::int32_t> ids,
       *error_msg = message;
     return false;
   };
-  const DeviceTensor& full = output_q6k_;
+  const DeviceTensor& full = head_trim_source();
   if (full.empty() || full.rows == 0 || full.format_state != nullptr ||
-      full.type != core::GgmlType::kQ6_K || full.rows != output_.rows)
+      (full.type != core::GgmlType::kQ6_K &&
+       full.type != core::GgmlType::kQ8_0) ||
+      full.rows != output_.rows || full.cols % 256 != 0)
     return fail(
-        "the trimmed head needs the Q6_K output head (UD-Q4_K_XL); this "
-        "artifact's head is not Q6_K");
+        "the trimmed head needs a Q6_K (UD-Q4_K_XL) or Q8_0 (UD-Q8_K_XL) "
+        "output head in its GGUF rows");
   if (ids.empty() || ids.size() > padded_rows || padded_rows >= full.rows ||
       inverse.size() != full.rows)
     return fail("the trimmed head must leave rows out");
