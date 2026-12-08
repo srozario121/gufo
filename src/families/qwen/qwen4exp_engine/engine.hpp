@@ -89,8 +89,9 @@ struct ModelOptions {
   std::string draft_vocab_set_path;
   /// Token-ID list (one decimal ID per line) the target output head scores
   /// (head_trim.hpp); the special and stop tokens are always added. Empty
-  /// keeps the full head. Excludes the draft-vocabulary options: the draft
-  /// reads the same compact rows.
+  /// keeps the full head. MTP and DFlash2 verify on it; it excludes the
+  /// draft-vocabulary options, since the MTP draft reads the same compact
+  /// rows.
   std::string head_trim_set_path;
   /// Top probability over the scored rows below which a position re-runs the
   /// full head; 0 never does.

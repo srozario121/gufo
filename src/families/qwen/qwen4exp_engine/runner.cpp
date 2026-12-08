@@ -970,7 +970,9 @@ using Fingerprints = Qwen4expCacheIdentities;
 /// The --vocab-trim-* options, which only models that declare them in their
 /// extension.json accept (Flash-Next); absent, the head is upstream's full
 /// head.
-bool ApplyHeadTrimOptions(const ext::ParsedOptions& given, bool use_mtp,
+/// `speculative`: MTP or DFlash2 decoding. Both verify on the target head
+/// the trim replaces; only MTP also drafts from its compact rows.
+bool ApplyHeadTrimOptions(const ext::ParsedOptions& given, bool speculative,
                           ModelOptions* model_options, std::string* error) {
   const auto* set = ext::FindOption<std::string>(given, "--vocab-trim-set");
   const auto* threshold =
@@ -980,10 +982,10 @@ bool ApplyHeadTrimOptions(const ext::ParsedOptions& given, bool use_mtp,
           nullptr ||
       ext::FindOption<std::string>(given, "--mtp-draft-vocab-set") != nullptr;
   if ((threshold != nullptr && !(*threshold >= 0.0 && *threshold <= 1.0)) ||
-      (set != nullptr && (!use_mtp || draft_vocab))) {
+      (set != nullptr && (!speculative || draft_vocab))) {
     if (error)
       *error =
-          "--vocab-trim-set needs --speculative mtp and excludes "
+          "--vocab-trim-set needs --speculative mtp or dflash2 and excludes "
           "--mtp-draft-vocab-prefix and --mtp-draft-vocab-set; "
           "--vocab-trim-fallback-threshold is in [0, 1]";
     return false;
@@ -1138,8 +1140,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   // Before the weights load, as the serve flags' own validation is.
   if (!ApplyDraftVocabOptions(options.provider_options, use_mtp, &model_options,
                               error) ||
-      !ApplyHeadTrimOptions(options.provider_options, use_mtp, &model_options,
-                            error))
+      !ApplyHeadTrimOptions(options.provider_options, use_mtp || use_dflash,
+                            &model_options, error))
     return nullptr;
   std::string load_error;
   auto model = Model::Load(options.model_path, model_options, std::move(stages),

@@ -151,7 +151,7 @@
       "providers": [
         "flash-next-q4"
       ],
-      "help": "Token-ID list (one decimal ID per line) the target output head scores instead of every row; the special and stop tokens are always added and the draft reads the same rows (needs --speculative mtp; excludes --mtp-draft-vocab-prefix and --mtp-draft-vocab-set)"
+      "help": "Token-ID list (one decimal ID per line) the target output head scores instead of every row; the special and stop tokens are always added and the MTP draft reads the same rows (needs --speculative mtp or dflash2; excludes --mtp-draft-vocab-prefix and --mtp-draft-vocab-set)"
     },
     {
       "name": "--vocab-trim-fallback-threshold",
