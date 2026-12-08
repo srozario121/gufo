@@ -1023,6 +1023,8 @@ __global__ void SsmConvKernel(const float* qkv, std::uint32_t qkv_stride,
 }
 
 constexpr std::uint32_t kSsmConvTokensPerThread = 8;
+// The register-history route snapshots up to this many tokens' prefixes.
+static_assert(kSsmConvTokensPerThread - 1 <= kMaxRollbackRows);
 
 template<bool kSaveHistory, bool kBatch>
 __global__ void SsmConv4Kernel(const float* qkv, std::uint32_t qkv_stride,

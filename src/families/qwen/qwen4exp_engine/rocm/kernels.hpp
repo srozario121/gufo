@@ -9,6 +9,7 @@
 #include <gufo/ext/sampling.hpp>
 
 #include "src/families/qwen/hip_common/rope.hpp"
+#include "src/families/qwen/qwen4exp_engine/rollback_rows.hpp"
 #include "src/families/qwen/qwen4exp_kernels/hc_mix.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
@@ -22,11 +23,8 @@
 /// pointers in their GGUF encoding.
 namespace gufo::models::qwen4exp::rocm {
 
-/// Stable per-prefix rollback addresses. Growing the depth does not move
-/// existing buffers or invalidate graphs captured for a smaller batch.
-struct RollbackRows {
-  float* rows[7]{};
-};
+// RollbackRows (rollback_rows.hpp) holds one row per draft of an eight-row
+// verification segment.
 
 // Recurrent rollback keeps the state after the first token, then exact
 // FP32 keys/decays/betas/errors for later tokens. No inverse or quantization.

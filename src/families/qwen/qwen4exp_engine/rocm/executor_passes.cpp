@@ -984,6 +984,8 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
         static_cast<std::uint32_t>(sizeof(RollbackRows::rows) /
                                    sizeof(float*)) +
         1;
+    static_assert(kSegment == kMaxRollbackRows + 1 && kSegment == 8,
+                  "ForwardWide cuts back within eight-row segments");
     const std::uint32_t segment = (keep - 1) / kSegment;
     const std::uint32_t local = keep - segment * kSegment;
     const bool whole = local == std::min(kSegment, n - segment * kSegment);
