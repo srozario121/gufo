@@ -286,7 +286,8 @@ public:
               " purpose=" + std::to_string(static_cast<unsigned>(e.purpose)) +
               " rank=" + std::to_string(e.rank) +
               " unique_bytes_freed=" + std::to_string(e.unique_bytes_freed) +
-              " ledger_bytes=" + std::to_string(e.ledger_bytes));
+              " ledger_bytes=" + std::to_string(e.ledger_bytes) +
+              " checkpoint=" + std::to_string(e.checkpoint.value));
     } catch (...) {
     }
   }
