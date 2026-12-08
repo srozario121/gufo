@@ -547,6 +547,26 @@ extern "C" int qwen4exp_mmq_q6_K_dense_vec_preq(const void* W, const void* X_q8,
   return hipGetLastError() == hipSuccess ? 0 : -3;
 }
 
+extern "C" int qwen4exp_mmq_q8_0_dense_vec_rows(
+    const void* W, const void* X_q8, float* out_f32, int M, int N, int K,
+    int stride_out, const int32_t* row_ids, const int32_t* flags,
+    hipStream_t stream) {
+  if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 || N > 8 || K <= 0 ||
+      K % 32 != 0 || stride_out <= 0 ||
+      (row_ids == nullptr && M > stride_out)) {
+    fprintf(stderr,
+            "qwen4exp_mmq_q8_0_dense_vec_rows: bad arguments M=%d N=%d K=%d "
+            "stride=%d\n",
+            M, N, K, stride_out);
+    return -1;
+  }
+  const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
+  mul_mat_vec_q8_head_dispatch(W, static_cast<const block_q8_1*>(X_q8),
+                               out_f32, K, M, N, input_stride, stride_out,
+                               row_ids, flags, stream);
+  return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
 extern "C" int qwen4exp_mmq_q6_K_dense_vec_rows(
     const void* W, const void* X_q8, float* out_f32, int M, int N, int K,
     int stride_out, const int32_t* row_ids, const int32_t* flags,

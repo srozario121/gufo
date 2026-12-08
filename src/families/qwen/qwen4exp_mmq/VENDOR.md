@@ -30,3 +30,9 @@ two rows per wave) for the trimmed head's fallback
 write only flagged inputs and use its own output stride, with each row's
 arithmetic unchanged, so a row scores bit-identically to the head kernel.
 The head kernel itself is unchanged; keep the copy in step with it.
+`mul_mat_vec_q8` and `mul_mat_vec_q8_ahead` take a `head_rows` template switch
+(default off, so every existing instantiation is unchanged) for the trimmed
+Q8_0 head of Qwen4-35B-A3B's UD-Q8_K_XL: `qwen4exp_mmq_q8_0_dense_vec_rows`
+launches the same ungated kernel choice as `mul_mat_vec_q8_dispatch` for 1-8
+inputs, over chosen rows and flagged inputs, with the per-row arithmetic
+unchanged.
