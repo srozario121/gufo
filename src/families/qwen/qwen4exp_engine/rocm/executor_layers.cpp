@@ -110,7 +110,11 @@ bool Executor::DenseF16Route(const DeviceTensor& w,
 
 bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
                        std::string* error_msg) const {
-  const DeviceTensor& w = model_->output_q6k();
+  return HeadQ6K(model_->output_q6k(), x, out, n_tokens, error_msg);
+}
+
+bool Executor::HeadQ6K(const DeviceTensor& w, const float* x, float* out,
+                       std::uint32_t n_tokens, std::string* error_msg) const {
   constexpr std::uint32_t kRows = 8;
   for (std::uint32_t r0 = 0; r0 < n_tokens; r0 += kRows) {
     const std::uint32_t rows = std::min(kRows, n_tokens - r0);
@@ -2043,7 +2047,10 @@ bool Executor::DefaultMtpHead(const DeviceMixer& head, const float* res,
   // the full-vocabulary row: the candidates and the argmax run over the
   // scored rows (ascending token IDs, so ties break exactly as over the full
   // row) and the winners are mapped back to token IDs.
-  const auto* trim = draft == nullptr ? model_->head_trim() : nullptr;
+  const auto* trim = draft == nullptr && model_->head_trim() != nullptr &&
+                             model_->head_trim()->draft
+                         ? model_->head_trim()
+                         : nullptr;
   const std::uint32_t rows = draft != nullptr
                                  ? prefix + speculative::kDraftVocabExtraRows
                              : trim != nullptr ? trim->scored
@@ -2054,7 +2061,7 @@ bool Executor::DefaultMtpHead(const DeviceMixer& head, const float* res,
             ? DraftLogits(*draft, s_.mixed, s_.logits, token && !candidates,
                           error_msg)
         : trim != nullptr
-            ? Dense(trim->head, s_.mixed, head_compact_, 1, error_msg)
+            ? TrimHeadProject(s_.mixed, 1, false, error_msg)
             : HeadProject(s_.mixed, s_.logits, 1, false, false, error_msg))) {
     return false;
   }

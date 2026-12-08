@@ -118,6 +118,9 @@ int main() {
     // Chains past eight rows verify through ForwardWide, as upstream.
     Require(!traits.wide16_verification(),
             "Qwen4 must not verify 9-16 rows in one Forward pass");
+    // Under an opt-in trimmed head the MTP draft keeps its own tables.
+    Require(!traits.head_trim_drafts_compact(),
+            "Qwen4's draft must keep its tables under the trimmed head");
     Require(fork::MtpVerifierRows(traits.max_mtp_draft_tokens()) ==
                 traits.max_mtp_draft_tokens() + 1,
             "Qwen4 verifier width must stay limit + 1");

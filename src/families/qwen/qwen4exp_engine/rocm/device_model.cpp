@@ -1016,16 +1016,26 @@ bool DeviceModel::SetHeadTrim(std::span<const std::int32_t> ids,
       *error_msg = message;
     return false;
   };
-  if (output_.empty() || output_.rows == 0 || output_.format_state != nullptr ||
-      output_.type != core::GgmlType::kQ8_0 ||
-      output_bytes_ % output_.rows != 0)
-    return fail("the trimmed head needs a row-addressable Q8_0 output head");
+  // The head the target projects: the Q6_K head kept in its GGUF rows when
+  // there is one (HeadQ6K), else output().
+  const bool q6k = !output_q6k_.empty();
+  const DeviceTensor& full = q6k ? output_q6k_ : output_;
+  if (q6k ? (output_q6k_.format_state != nullptr ||
+             output_q6k_.rows != output_.rows || output_q6k_.cols % 256 != 0)
+          : (output_.empty() || output_.rows == 0 ||
+             output_.format_state != nullptr ||
+             output_.type != core::GgmlType::kQ8_0 ||
+             output_bytes_ % output_.rows != 0))
+    return fail(
+        "the trimmed head needs a row-addressable Q8_0 or Q6_K output head");
   if (ids.empty() || ids.size() > padded_rows || padded_rows >= output_.rows ||
       inverse.size() != output_.rows)
     return fail("the trimmed head must leave rows out");
   if (!std::isfinite(threshold) || threshold < 0.0F || threshold > 1.0F)
     return fail("the trimmed head's fallback threshold must be in [0, 1]");
-  const std::size_t row_bytes = output_bytes_ / output_.rows;
+  // A Q6_K row is cols / 256 blocks of 210 bytes (block_q6_K).
+  const std::size_t row_bytes =
+      q6k ? std::size_t{full.cols} / 256 * 210 : output_bytes_ / output_.rows;
   const std::size_t head_bytes = std::size_t{padded_rows} * row_bytes;
   void* head = nullptr;
   void* id_map = nullptr;
@@ -1051,7 +1061,7 @@ bool DeviceModel::SetHeadTrim(std::span<const std::int32_t> ids,
     release();
     return fail("trimmed head: upload failed");
   }
-  GatherRows(output_.data, static_cast<const std::int32_t*>(id_map), head,
+  GatherRows(full.data, static_cast<const std::int32_t*>(id_map), head,
              static_cast<std::uint32_t>(ids.size()), row_bytes, nullptr);
   if (hipDeviceSynchronize() != hipSuccess || hipGetLastError() != hipSuccess) {
     release();
@@ -1061,8 +1071,9 @@ bool DeviceModel::SetHeadTrim(std::span<const std::int32_t> ids,
   allocations_.push_back(id_map);
   allocations_.push_back(inverse_map);
   bytes_ += head_bytes + kTailMargin + ids.size_bytes() + inverse.size_bytes();
-  head_trim_.head = output_;
+  head_trim_.head = full;
   head_trim_.head.data = head;
+  head_trim_.q6k = q6k;
   head_trim_.head.rows = padded_rows;
   head_trim_.inverse = static_cast<const std::int32_t*>(inverse_map);
   head_trim_.ids = static_cast<const std::int32_t*>(id_map);
@@ -1115,6 +1126,8 @@ bool DeviceModel::SetHeadTrimTier2(std::uint32_t rows, float threshold,
     return fail(
         "--vocab-trim-tier2 needs the trimmed head and a fallback "
         "threshold above 0");
+  if (head_trim_.q6k)
+    return fail("--vocab-trim-tier2 needs a Q8_0 output head");
   if (rows >= output_.rows)
     return fail("--vocab-trim-tier2 must be below the vocabulary size");
   if (!(threshold <= 1.0F))

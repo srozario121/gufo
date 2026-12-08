@@ -222,6 +222,14 @@ public:
   /// compact copy, and the token ID -> compact row map.
   struct HeadTrim {
     DeviceTensor head;                     ///< rows = padded compact rows
+    /// The compact copy is of the Q6_K head (output_q6k(), Qwen4-35B-A3B's
+    /// UD-Q4_K_XL), projected and re-read by the Q6_K head kernels; else of
+    /// a Q8_0 output() (Flash-Next, Qwen4's UD-Q8_K_XL).
+    bool q6k{false};
+    /// The MTP draft reads the compact rows too (ModelTraits::
+    /// head_trim_drafts_compact; Flash-Next); else it keeps its own draft
+    /// tables and only the target head is trimmed (Qwen4-35B-A3B).
+    bool draft{true};
     const std::int32_t* inverse{nullptr};  ///< device, vocab entries
     const std::int32_t* ids{nullptr};      ///< device, compact row -> token ID
     std::uint32_t scored{0};               ///< compact rows that are real
@@ -256,6 +264,9 @@ public:
                                  std::string* error_msg);
   /// Turns the head's device-side timing on (default off); needs SetHeadTrim.
   void SetHeadTrimTiming(bool on) noexcept { head_trim_.timing = on; }
+  /// Whether the MTP draft reads the compact rows (default yes); needs
+  /// SetHeadTrim.
+  void SetHeadTrimDraft(bool on) noexcept { head_trim_.draft = on; }
   /// Turns the fallback's measurement counters on (default off); needs
   /// SetHeadTrim.
   void SetHeadTrimCounters(bool on) noexcept { head_trim_.counters = on; }

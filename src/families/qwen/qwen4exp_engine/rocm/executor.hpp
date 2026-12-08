@@ -871,6 +871,17 @@ private:
   /// per launch: every head row takes this one route at any batch width.
   bool HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
                std::string* error_msg) const;
+  /// The same over another Q6_K head in that layout (the trimmed head's
+  /// compact copy).
+  bool HeadQ6K(const DeviceTensor& w, const float* x, float* out,
+               std::uint32_t n_tokens, std::string* error_msg) const;
+  /// The trimmed head's compact projection of `rows` rows into
+  /// head_compact_: HeadQ6K for a Q6_K copy, Dense/DenseBatch otherwise.
+  bool TrimHeadProject(const float* x, std::uint32_t rows, bool batch,
+                       std::string* error_msg) const;
+  /// HeadFallbackPass over a Q6_K head (output_q6k()); null on failure.
+  const std::int32_t* HeadFallbackPassQ6K(const float* x, float* out,
+                                          std::uint32_t rows) const;
   /// out = (up . x) * silu(gate . x); s_.shexp_gate is scratch.
   /// With `down` (the projection that consumes the result), a wide batch
   /// leaves only that projection's staged input form (F16 rows in

@@ -260,13 +260,16 @@ std::shared_ptr<Model> Model::Load(
   // whichever prefix the run-time plan chooses. Only a model whose options
   // declare --mtp-draft-vocab-prefix/-set (Flash-Next) sets a plan; without
   // one, upstream's path is unchanged. The trimmed head excludes both.
-  const bool draft_plan = m->mtp_weights_ && !m->head_trimmed_ &&
+  // A trim whose draft keeps its own tables (Qwen4) leaves them be.
+  const bool trim_drafts =
+      m->head_trimmed_ && m->traits().head_trim_drafts_compact();
+  const bool draft_plan = m->mtp_weights_ && !trim_drafts &&
                           (options.draft_vocab_prefix != 0 ||
                            !options.draft_vocab_set_path.empty());
   if (draft_plan) {
     if (!m->LoadDraftPlan(options, error_msg))
       return nullptr;
-  } else if (((m->mtp_weights_ && !m->head_trimmed_) ||
+  } else if (((m->mtp_weights_ && !trim_drafts) ||
               !options.dflash_model_path.empty()) &&
              m->device_->output().rows > m->draft_prefix_) {
     // Under the trimmed head the MTP draft reads the compact rows instead;
@@ -524,6 +527,7 @@ bool Model::LoadHeadTrim(const ModelOptions& options, std::string* error_msg) {
   if (!device_->SetHeadTrim(plan.ids, plan.inverse, plan.padded_rows,
                             options.head_trim_threshold, error_msg))
     return false;
+  device_->SetHeadTrimDraft(traits().head_trim_drafts_compact());
   device_->SetHeadTrimTiming(options.head_trim_timing);
   device_->SetHeadTrimCounters(options.head_trim_counters);
   device_->SetHeadTrimRowLog(options.head_trim_rowlog);
@@ -540,6 +544,9 @@ bool Model::LoadHeadTrim(const ModelOptions& options, std::string* error_msg) {
             << " special_added=" << plan.added_special
             << " rows=" << plan.ids.size() << " padded=" << plan.padded_rows
             << " of=" << vocab
+            << " head=" << (device_->head_trim()->q6k ? "q6_k" : "q8_0")
+            << " draft_compact="
+            << (device_->head_trim()->draft ? 1 : 0)
             << " fallback_threshold=" << options.head_trim_threshold
             << " timing=" << (options.head_trim_timing ? 1 : 0)
             << " counters=" << (options.head_trim_counters ? 1 : 0)

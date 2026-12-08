@@ -1559,8 +1559,7 @@ bool Executor::HeadProject(const float* x, float* out, std::uint32_t rows,
     HeadTimingStamp(head_timing_, 0, stream_);
     HeadTimingStamp(head_timing_, 4, stream_);
   }
-  if (!(batch ? DenseBatch(trim->head, x, head_compact_, rows, error_msg)
-              : Dense(trim->head, x, head_compact_, rows, error_msg)))
+  if (!TrimHeadProject(x, rows, batch, error_msg))
     return false;
   if (timed)
     HeadTimingStamp(head_timing_, 1, stream_);
@@ -1586,6 +1585,10 @@ bool Executor::HeadProject(const float* x, float* out, std::uint32_t rows,
     if (timed)
       HeadTimingStamp(head_timing_, 3, stream_);
     final_flags = HeadFallbackPass(x, out, rows);
+    if (final_flags == nullptr) {
+      AssignError(error_msg, "trimmed head: full-head fallback failed");
+      return false;
+    }
   }
   if (timed)
     HeadTimingFinish(head_timing_, final_flags, rows, with_fallback, stream_,
@@ -1598,10 +1601,62 @@ bool Executor::HeadProject(const float* x, float* out, std::uint32_t rows,
   return Check(hipGetLastError(), "trimmed head", error_msg);
 }
 
+bool Executor::TrimHeadProject(const float* x, std::uint32_t rows, bool batch,
+                               std::string* error_msg) const {
+  const auto* trim = model_->head_trim();
+  // A Q6_K compact copy takes the head kernel (HeadQ6K), whose rows score
+  // independently, so each compact row has its full-head row's bits.
+  if (trim->q6k)
+    return HeadQ6K(trim->head, x, head_compact_, rows, error_msg);
+  return batch ? DenseBatch(trim->head, x, head_compact_, rows, error_msg)
+               : Dense(trim->head, x, head_compact_, rows, error_msg);
+}
+
+const std::int32_t* Executor::HeadFallbackPassQ6K(const float* x, float* out,
+                                                  std::uint32_t rows) const {
+  // The Q6_K head re-read for the flagged rows: HeadQ6K's quantization of
+  // the same eight-row pieces, and the head kernel's copy over chosen rows
+  // (qwen4exp_mmq_q6_K_dense_vec_rows), which writes only flagged inputs
+  // and, with --vocab-trim-fallback-skip-scored, reads only the rows the
+  // compact copy did not score.
+  const auto& full = model_->output_q6k();
+  const auto* trim = model_->head_trim();
+  const std::uint32_t vocab = full.rows;
+  const std::int32_t* list = trim->skip_scored ? trim->unscored : nullptr;
+  const std::uint32_t total = trim->skip_scored ? trim->n_unscored : vocab;
+  constexpr std::uint32_t kRows = 8;
+  for (std::uint32_t r0 = 0; r0 < rows; r0 += kRows) {
+    const std::uint32_t n = std::min(kRows, rows - r0);
+    const float* src = x + static_cast<std::size_t>(r0) * full.cols;
+    Q8Input q;
+    if (!Quantize(src, n, full.cols, &q, nullptr))
+      return nullptr;
+    const void* input = q.data;
+    if (input == nullptr) {
+      void* slot = s_.x_q8[q8_slot_];
+      q8_slot_ ^= 1u;
+      if (qwen4exp_mmq_quantize_q8_1(src, slot, static_cast<int>(n),
+                                     static_cast<int>(full.cols),
+                                     stream_) != 0)
+        return nullptr;
+      input = slot;
+    }
+    if (qwen4exp_mmq_q6_K_dense_vec_rows(
+            full.data, input, out + static_cast<std::size_t>(r0) * vocab,
+            static_cast<int>(total), static_cast<int>(n),
+            static_cast<int>(full.cols), static_cast<int>(vocab), list,
+            head_flags_ + r0, stream_) != 0)
+      return nullptr;
+  }
+  return head_flags_;
+}
+
 const std::int32_t* Executor::HeadFallbackPass(const float* x, float* out,
                                                std::uint32_t rows) const {
   const auto& full = model_->output();
   const auto* trim = model_->head_trim();
+  if (trim->q6k)
+    return HeadFallbackPassQ6K(x, out, rows);
   const std::uint32_t vocab = full.rows;
   const std::size_t row_bytes = model_->output_row_bytes();
   // The head rows the full pass reads: all of them, or (skip-scored) only
@@ -1675,6 +1730,10 @@ bool Executor::ResolveDeferredHeadRows(std::uint32_t from, std::uint32_t rows,
     HeadTimingStamp(head_timing_, 3, stream_);
   const std::int32_t* final_flags =
       HeadFallbackPass(head_last_x_, head_last_out_, head_last_rows_);
+  if (final_flags == nullptr) {
+    AssignError(error_msg, "trimmed head: deferred full-head pass failed");
+    return false;
+  }
   if (timed)
     HeadTimingFinish(head_timing_, final_flags, head_last_rows_, true, stream_,
                      true, trim->tier2_rows != 0 ? head_flags_ : nullptr);

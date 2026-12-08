@@ -164,6 +164,50 @@
         "qwen4-35b-a3b-q4"
       ],
       "help": "MTP draft model path for speculative decoding"
+    },
+    {
+      "name": "--vocab-trim-set",
+      "type": "path",
+      "commands": [
+        "serve"
+      ],
+      "providers": [
+        "qwen4-35b-a3b-q4"
+      ],
+      "help": "Token-ID list (one decimal ID per line) the target output head scores instead of every row; the special and stop tokens are always added. Only the target head is trimmed (the MTP draft keeps its own tables); needs a Q6_K (UD-Q4_K_XL) or Q8_0 (UD-Q8_K_XL) output head"
+    },
+    {
+      "name": "--vocab-trim-fallback-threshold",
+      "type": "number",
+      "commands": [
+        "serve"
+      ],
+      "providers": [
+        "qwen4-35b-a3b-q4"
+      ],
+      "help": "With --vocab-trim-set: re-run the full head for a position whose best probability over the scored rows is below P (default: 0.5; 0 never)"
+    },
+    {
+      "name": "--vocab-trim-discard-aware",
+      "type": "boolean",
+      "commands": [
+        "serve"
+      ],
+      "providers": [
+        "qwen4-35b-a3b-q4"
+      ],
+      "help": "With --vocab-trim-set and a fallback threshold above 0: a greedy chain verified on the device drops the fallback flags after its first unflagged rejected draft token, whose rows are never used. Output unchanged"
+    },
+    {
+      "name": "--vocab-trim-fallback-skip-scored",
+      "type": "boolean",
+      "commands": [
+        "serve"
+      ],
+      "providers": [
+        "qwen4-35b-a3b-q4"
+      ],
+      "help": "With --vocab-trim-set and a fallback threshold above 0: the full-head pass reads only the rows the scored set does not hold; the scored values are already the full head's, bit for bit"
     }
   ],
   "targets": {

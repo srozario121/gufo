@@ -1166,6 +1166,71 @@ void CheckQ6KHeadWidths() {
     }
   }
   std::cout << "Q6_K head 1027x2048: 2..8 inputs equal one-input launches\n";
+  // The trimmed head's copy of the kernel (qwen4exp_mmq_q6_K_dense_vec_rows):
+  // over a compact copy of chosen rows, and over the full head re-reading
+  // chosen rows for flagged inputs only, every written logit equals the head
+  // kernel's bit for bit, and unflagged inputs and unread rows stay
+  // untouched.
+  {
+    std::vector<std::int32_t> chosen;
+    for (int r = 0; r < rows; r += 3)
+      chosen.push_back(r);
+    chosen.push_back(rows - 1);
+    const int m = static_cast<int>(chosen.size());
+    const std::size_t row_bytes = std::size_t{cols / 256} * kBlockBytes;
+    std::vector<std::uint8_t> compact(std::size_t{m} * row_bytes);
+    for (int i = 0; i < m; ++i)
+      std::memcpy(compact.data() + std::size_t{i} * row_bytes,
+                  w.data() + std::size_t{chosen[i]} * row_bytes, row_bytes);
+    auto* dc = Upload(compact);
+    auto* dids = Upload(chosen);
+    std::vector<std::int32_t> flags(tokens, 0);
+    flags[1] = flags[4] = flags[7] = 1;
+    auto* dflags = Upload(flags);
+    for (int n = 1; n <= tokens; ++n) {
+      // Compact copy, every input.
+      auto* out = Upload(std::vector<float>(std::size_t{n} * m, -1.0F));
+      if (qwen4exp_mmq_q6_K_dense_vec_rows(dc, dq, out, m, n, cols, m, nullptr,
+                                           nullptr, nullptr))
+        throw std::runtime_error("compact Q6_K head launch failed");
+      const auto got = Download(out, std::size_t{n} * m);
+      for (int j = 0; j < n; ++j)
+        for (int i = 0; i < m; ++i)
+          if (std::memcmp(&got[std::size_t{j} * m + i],
+                          &reference[std::size_t{j} * rows + chosen[i]],
+                          sizeof(float)) != 0)
+            throw std::runtime_error("compact Q6_K row differs: n=" +
+                                     std::to_string(n));
+      (void)hipFree(out);
+      // Full head, chosen rows, flagged inputs only, into a full-width
+      // output.
+      auto* full = Upload(std::vector<float>(std::size_t{n} * rows, -1.0F));
+      if (qwen4exp_mmq_q6_K_dense_vec_rows(dw, dq, full, m, n, cols, rows,
+                                           dids, dflags, nullptr))
+        throw std::runtime_error("flagged Q6_K head launch failed");
+      const auto fgot = Download(full, std::size_t{n} * rows);
+      for (int j = 0; j < n; ++j)
+        for (int r = 0; r < rows; ++r) {
+          const bool read =
+              flags[j] != 0 && std::binary_search(chosen.begin(), chosen.end(),
+                                                  static_cast<std::int32_t>(r));
+          const float expect =
+              read ? reference[std::size_t{j} * rows + r] : -1.0F;
+          if (std::memcmp(&fgot[std::size_t{j} * rows + r], &expect,
+                          sizeof(float)) != 0)
+            throw std::runtime_error("flagged Q6_K row differs: n=" +
+                                     std::to_string(n) + " input " +
+                                     std::to_string(j) + " row " +
+                                     std::to_string(r));
+        }
+      (void)hipFree(full);
+    }
+    for (void* p : {static_cast<void*>(dc), static_cast<void*>(dids),
+                    static_cast<void*>(dflags)})
+      (void)hipFree(p);
+    std::cout << "Q6_K head rows kernel: compact and flagged rows equal the "
+                 "head kernel's bits\n";
+  }
   for (void* p : {static_cast<void*>(dw), static_cast<void*>(dx), dq,
                   static_cast<void*>(single), static_cast<void*>(batch)})
     (void)hipFree(p);
