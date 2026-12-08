@@ -908,6 +908,37 @@ void RemapDraftIds(std::uint32_t* ids, std::uint32_t n, std::uint32_t prefix,
 /// Number of IDs in each of the two selection buffers.
 std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab);
 
+// ---- Trimmed target head (head_trim.hpp); all graph-safe ----
+
+/// Compact logits (`rows` rows of `stride` floats) to full-vocabulary rows:
+/// token t takes compact[inverse[t]], or -infinity when inverse[t] < 0.
+void ExpandHeadLogits(const float* compact, const std::int32_t* inverse,
+                      float* out, std::uint32_t rows, std::uint32_t vocab,
+                      std::uint32_t stride, hipStream_t stream);
+
+/// Per row of compact logits (the first `scored` of `stride`): flags[r] = 1
+/// when the top probability 1 / sum(exp(x - max)) is below `threshold` or is
+/// not a number, else 0. counters[0] += rows, counters[1] += flagged rows.
+/// With `argmax_tokens`, also the argmax token over the finite scored rows
+/// (ids[row]; lowest index among equals; -1 for none).
+void HeadConfidence(const float* compact, std::uint32_t rows,
+                    std::uint32_t scored, std::uint32_t stride, float threshold,
+                    std::int32_t* flags, unsigned long long* counters,
+                    hipStream_t stream, const std::int32_t* ids = nullptr,
+                    std::int32_t* argmax_tokens = nullptr);
+
+/// Discard-aware flagging of one greedy verification chain of `rows` rows
+/// (one thread; host reference HeadTrimDiscardScan): row j is judged against
+/// tokens[j + 1]; the first unflagged row whose argmax differs clears the
+/// flags of every row after it.
+void HeadChainDiscard(const std::int32_t* argmax_tokens,
+                      const std::int32_t* tokens, std::int32_t* flags,
+                      std::uint32_t rows, hipStream_t stream);
+
+/// counters[2] += 1 when any of `rows` flags is set: one full-head pass.
+void HeadCountFullRead(const std::int32_t* flags, std::uint32_t rows,
+                       unsigned long long* counters, hipStream_t stream);
+
 /// Exact MTP top-64 selection, descending score with lowest-token-ID ties.
 /// Nonfinite scores become -infinity. Both ID buffers have room for
 /// MtpCandidateWorkspaceSize(vocab); scores receives min(vocab, 64) values.

@@ -10607,4 +10607,151 @@ void MtpTopCandidates(const float* logits, std::uint32_t* ids,
                                       stream);
 }
 
+// ---- Trimmed target head (head_trim.hpp) ----
+
+__global__ void ExpandHeadLogitsKernel(const float* compact,
+                                       const std::int32_t* inverse, float* out,
+                                       std::uint32_t vocab,
+                                       std::uint32_t stride) {
+  const std::uint32_t id = blockIdx.x * blockDim.x + threadIdx.x;
+  if (id >= vocab)
+    return;
+  const std::int32_t row = inverse[id];
+  out[static_cast<std::size_t>(blockIdx.y) * vocab + id] =
+      row >= 0 ? compact[static_cast<std::size_t>(blockIdx.y) * stride + row]
+               : -INFINITY;
+}
+
+void ExpandHeadLogits(const float* compact, const std::int32_t* inverse,
+                      float* out, std::uint32_t rows, std::uint32_t vocab,
+                      std::uint32_t stride, hipStream_t stream) {
+  hipLaunchKernelGGL(ExpandHeadLogitsKernel, dim3(Blocks(vocab), rows),
+                     dim3(kThreads), 0, stream, compact, inverse, out, vocab,
+                     stride);
+}
+
+__global__ void HeadConfidenceKernel(const float* compact, std::uint32_t n,
+                                     std::uint32_t stride, float threshold,
+                                     std::int32_t* flags,
+                                     unsigned long long* counters,
+                                     const std::int32_t* ids,
+                                     std::int32_t* argmax_tokens) {
+  __shared__ float shared[kThreads];
+  __shared__ float shared_best[kThreads];
+  __shared__ std::int32_t shared_index[kThreads];
+  const float* row = compact + static_cast<std::size_t>(blockIdx.x) * stride;
+  const bool want_argmax = argmax_tokens != nullptr;
+  constexpr std::int32_t kNone = 0x7fffffff;
+  float maximum = -INFINITY;
+  float best = -INFINITY;
+  std::int32_t best_index = kNone;
+  for (std::uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+    const float v = row[i];
+    maximum = fmaxf(maximum, v);
+    // The verification argmax takes finite values only, strictly greater, so
+    // among equals the lowest index (ascending within one thread's stride).
+    if (want_argmax && isfinite(v) && v > best) {
+      best = v;
+      best_index = static_cast<std::int32_t>(i);
+    }
+  }
+  shared[threadIdx.x] = maximum;
+  shared_best[threadIdx.x] = best;
+  shared_index[threadIdx.x] = best_index;
+  __syncthreads();
+  for (unsigned step = kThreads / 2; step > 0; step >>= 1) {
+    if (threadIdx.x < step) {
+      shared[threadIdx.x] =
+          fmaxf(shared[threadIdx.x], shared[threadIdx.x + step]);
+      if (want_argmax) {
+        const float other = shared_best[threadIdx.x + step];
+        const std::int32_t other_index = shared_index[threadIdx.x + step];
+        if (other > shared_best[threadIdx.x] ||
+            (other == shared_best[threadIdx.x] &&
+             other_index < shared_index[threadIdx.x])) {
+          shared_best[threadIdx.x] = other;
+          shared_index[threadIdx.x] = other_index;
+        }
+      }
+    }
+    __syncthreads();
+  }
+  maximum = shared[0];
+  const std::int32_t winner = shared_index[0];
+  __syncthreads();
+  float sum = 0.0F;
+  for (std::uint32_t i = threadIdx.x; i < n; i += blockDim.x)
+    sum += expf(row[i] - maximum);
+  shared[threadIdx.x] = sum;
+  __syncthreads();
+  for (unsigned step = kThreads / 2; step > 0; step >>= 1) {
+    if (threadIdx.x < step)
+      shared[threadIdx.x] += shared[threadIdx.x + step];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    // NaN (a NaN logit, or no finite row) is "not confident": it falls back.
+    const float probability = 1.0F / shared[0];
+    const bool fall_back = !(probability >= threshold);
+    flags[blockIdx.x] = fall_back ? 1 : 0;
+    atomicAdd(&counters[0], 1ULL);
+    if (fall_back)
+      atomicAdd(&counters[1], 1ULL);
+    if (want_argmax)
+      argmax_tokens[blockIdx.x] = winner == kNone ? -1 : ids[winner];
+  }
+}
+
+void HeadConfidence(const float* compact, std::uint32_t rows,
+                    std::uint32_t scored, std::uint32_t stride, float threshold,
+                    std::int32_t* flags, unsigned long long* counters,
+                    hipStream_t stream, const std::int32_t* ids,
+                    std::int32_t* argmax_tokens) {
+  hipLaunchKernelGGL(HeadConfidenceKernel, dim3(rows), dim3(kThreads), 0,
+                     stream, compact, scored, stride, threshold, flags,
+                     counters, ids, argmax_tokens);
+}
+
+__global__ void HeadChainDiscardKernel(const std::int32_t* argmax_tokens,
+                                       const std::int32_t* tokens,
+                                       std::int32_t* flags,
+                                       std::uint32_t rows) {
+  if (threadIdx.x != 0 || blockIdx.x != 0)
+    return;
+  for (std::uint32_t j = 0; j + 1 < rows; ++j) {
+    const std::int32_t token = argmax_tokens[j];
+    if (flags[j] != 0 || token < 0 || token == tokens[j + 1])
+      continue;
+    for (std::uint32_t q = j + 1; q < rows; ++q)
+      flags[q] = 0;
+    break;
+  }
+}
+
+void HeadChainDiscard(const std::int32_t* argmax_tokens,
+                      const std::int32_t* tokens, std::int32_t* flags,
+                      std::uint32_t rows, hipStream_t stream) {
+  hipLaunchKernelGGL(HeadChainDiscardKernel, dim3(1), dim3(1), 0, stream,
+                     argmax_tokens, tokens, flags, rows);
+}
+
+__global__ void HeadCountFullReadKernel(const std::int32_t* flags,
+                                        std::uint32_t rows,
+                                        unsigned long long* counters) {
+  if (threadIdx.x != 0 || blockIdx.x != 0)
+    return;
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    if (flags[r] != 0) {
+      counters[2] += 1ULL;
+      return;
+    }
+  }
+}
+
+void HeadCountFullRead(const std::int32_t* flags, std::uint32_t rows,
+                       unsigned long long* counters, hipStream_t stream) {
+  hipLaunchKernelGGL(HeadCountFullReadKernel, dim3(1), dim3(1), 0, stream,
+                     flags, rows, counters);
+}
+
 }  // namespace gufo::models::qwen4_35b_a3b::rocm

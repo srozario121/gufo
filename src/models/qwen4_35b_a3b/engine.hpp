@@ -21,6 +21,7 @@
 #include "src/models/qwen4_35b_a3b/config.hpp"
 #include "src/models/qwen4_35b_a3b/dflash2.hpp"
 #include "src/models/qwen4_35b_a3b/dflash2_policy.hpp"
+#include "src/models/qwen4_35b_a3b/head_trim.hpp"
 #include "src/models/qwen4_35b_a3b/mtp_policy.hpp"
 #include "src/models/qwen4_35b_a3b/ngram.hpp"
 
@@ -67,6 +68,19 @@ struct ModelOptions {
   /// artifact's own setting, which is always off: no GGUF metadata key sets
   /// it today.
   std::optional<RopeScaling> rope_scaling{};
+  /// Token-ID list (one decimal ID per line) the target output head scores
+  /// (head_trim.hpp); the special and stop tokens are always added. Empty
+  /// keeps the full head. The MTP draft keeps its own tables.
+  std::string head_trim_set_path;
+  /// Top probability over the scored rows below which a row re-runs the full
+  /// head; 0 never does.
+  float head_trim_threshold = kHeadTrimDefaultThreshold;
+  /// Greedy verification chains drop the fallback flags after their first
+  /// confident rejection (--vocab-trim-discard-aware).
+  bool head_trim_discard_aware = false;
+  /// The fallback reads only the rows the compact head did not score
+  /// (--vocab-trim-fallback-skip-scored).
+  bool head_trim_skip_scored = false;
 };
 
 class Session;
@@ -130,6 +144,12 @@ public:
   }
   [[nodiscard]] bool HasMtp() const noexcept;
   [[nodiscard]] bool HasDflash2() const noexcept { return dflash_ != nullptr; }
+  /// The target head scores a token subset (ModelOptions::head_trim_set_path).
+  [[nodiscard]] bool HeadTrimmed() const noexcept { return head_trimmed_; }
+  /// Discard-aware flagging is on (ModelOptions::head_trim_discard_aware).
+  [[nodiscard]] bool HeadDiscardAware() const noexcept {
+    return head_discard_aware_;
+  }
   /// Trunk tensors the official GGUF keeps in F32 but this artifact stores
   /// as Q8_0 (see `ExpandedQ8_0Tensors`). The official MTP sidecar ships its
   /// inject as Q8_0, so the draft block is not counted.
@@ -200,6 +220,11 @@ private:
   bool d2_subset_{false};
   /// Prefix and special tokens: always in the small head.
   [[nodiscard]] bool InDraftSubset(std::int32_t token) const;
+  bool head_trimmed_{false};
+  bool head_discard_aware_{false};
+  /// Sets the trimmed target head from ModelOptions::head_trim_set_path.
+  [[nodiscard]] bool LoadHeadTrim(const ModelOptions& options,
+                                  std::string* error_msg);
 
   friend class Session;
   friend class ContinuationAdapter;
@@ -313,10 +338,14 @@ public:
     /// Of drafted/accepted: proposals copied by prompt lookup.
     std::uint64_t lookup{0};
     std::uint64_t lookup_accepted{0};
+    /// Trimmed head (head_trim.hpp), counted for the whole model since it
+    /// loaded and read afresh by every Statistics() call: target rows scored,
+    /// rows re-run on the full head, full-head passes. Take differences.
+    std::uint64_t head_rows{0};
+    std::uint64_t head_fallbacks{0};
+    std::uint64_t head_full_reads{0};
   };
-  [[nodiscard]] const SpeculativeStats& Statistics() const noexcept {
-    return stats_;
-  }
+  [[nodiscard]] const SpeculativeStats& Statistics() const noexcept;
   /// PLE rows gathered by this execution slot since creation; zero without
   /// a PLE table.
   [[nodiscard]] NgramTotals NgramRowTotals() const noexcept;
@@ -441,7 +470,7 @@ private:
   /// per copy). Below one half, a new copy source must match as long as a
   /// sampled one before it replaces the drafter's proposal.
   float copy_trust_{1.0F};
-  SpeculativeStats stats_;
+  mutable SpeculativeStats stats_;
   std::shared_ptr<const qwen::vision::Prompt> image_prompt_;
   [[nodiscard]] std::span<const std::uint8_t> ImageIdentity(
       std::size_t token_count) const;

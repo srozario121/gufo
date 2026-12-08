@@ -173,6 +173,34 @@ public:
   [[nodiscard]] bool SetDraftVocab(std::uint32_t prefix_rows,
                                    std::vector<std::int32_t> specials,
                                    std::string* error_msg);
+  /// The trimmed target head (head_trim.hpp): the set's rows of
+  /// output_q6k() in a compact copy, and the maps beside it. Only the target
+  /// head reads it; the MTP draft keeps its own tables.
+  struct HeadTrim {
+    DeviceTensor head;                      ///< Q6_K, rows = padded rows
+    const std::int32_t* inverse{nullptr};   ///< device, token -> row or -1
+    const std::int32_t* ids{nullptr};       ///< device, row -> token
+    const std::int32_t* unscored{nullptr};  ///< device, skip-scored list
+    std::uint32_t n_unscored{0};
+    std::uint32_t scored{0};      ///< compact rows that are real
+    float threshold{0.0F};        ///< fall back below this top probability
+    bool discard_aware{false};    ///< --vocab-trim-discard-aware
+    bool skip_scored{false};      ///< --vocab-trim-fallback-skip-scored
+  };
+  /// Copies output_q6k() rows `ids` (ascending token IDs; `padded_rows` >=
+  /// their count) into a compact device copy, row ranges at a time, and keeps
+  /// `inverse` (one entry per output row, -1 for a row that is not scored)
+  /// beside it; with `skip_scored` also the unscored token list the fallback
+  /// reads. Needs the Q6_K output head the executor projects (HeadQ6K): the
+  /// compact rows then score bit-identically to the full head.
+  [[nodiscard]] bool SetHeadTrim(std::span<const std::int32_t> ids,
+                                 std::span<const std::int32_t> inverse,
+                                 std::uint32_t padded_rows, float threshold,
+                                 bool discard_aware, bool skip_scored,
+                                 std::string* error_msg);
+  [[nodiscard]] const HeadTrim* head_trim() const noexcept {
+    return head_trim_.head.empty() ? nullptr : &head_trim_;
+  }
   const DeviceMixer& hc_head() const noexcept { return hc_head_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
   [[nodiscard]] bool has_mtp() const noexcept { return has_mtp_; }
@@ -207,6 +235,7 @@ private:
   DeviceTensor draft_source_;
   std::size_t draft_source_bytes_{0};
   std::vector<std::int32_t> draft_specials_;
+  HeadTrim head_trim_;
   DeviceMixer hc_head_;
   std::vector<DeviceLayer> layers_;
   DeviceLayer mtp_;

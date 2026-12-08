@@ -27,6 +27,7 @@
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/host.hpp"
 #include "gufo/ext/host_budget.hpp"
+#include "gufo/ext/options.hpp"
 #include "gufo/ext/sha256.hpp"
 #include "src/models/qwen4_35b_a3b/continuation_adapter.hpp"
 #include "src/models/qwen4_35b_a3b/continuation_identity.hpp"
@@ -44,6 +45,30 @@ using namespace gufo::ext;
 
 using Qwen4Model = models::qwen4_35b_a3b::Model;
 using Qwen4Session = models::qwen4_35b_a3b::Session;
+
+/// The trimmed head's counters (head_trim.hpp) over one decode step, as
+/// TextDecodeStep::counters. The counters are the model's, so a batched step
+/// reports the whole step's to each of its requests. Nothing without a
+/// trimmed head.
+void AddHeadTrimCounters(const Qwen4Model& model,
+                         const Qwen4Session::SpeculativeStats& before,
+                         const Qwen4Session::SpeculativeStats& after,
+                         TextDecodeStep* step) {
+  if (!model.HeadTrimmed())
+    return;
+  const auto rows = static_cast<double>(after.head_rows - before.head_rows);
+  const auto fallbacks =
+      static_cast<double>(after.head_fallbacks - before.head_fallbacks);
+  step->counters.push_back({.name = "head_trim_rows", .value = rows});
+  step->counters.push_back({.name = "head_trim_fallbacks", .value = fallbacks});
+  step->counters.push_back(
+      {.name = "head_trim_full_reads",
+       .value = static_cast<double>(after.head_full_reads -
+                                    before.head_full_reads)});
+  step->counters.push_back({.name = "head_trim_fallback_rate",
+                            .value = fallbacks,
+                            .rate_of = "head_trim_rows"});
+}
 
 std::vector<std::int32_t> Qwen4EngineTokens(
     std::span<const TextRunnerToken> tokens) {
@@ -694,6 +719,7 @@ public:
     step.lookup_tokens = stats_after.lookup - stats_before.lookup;
     step.lookup_accepted_tokens =
         stats_after.lookup_accepted - stats_before.lookup_accepted;
+    AddHeadTrimCounters(*model_, stats_before, stats_after, &step);
     return step;
   }
 
@@ -785,6 +811,7 @@ public:
       step.lookup_tokens = stats.lookup - before[i].lookup;
       step.lookup_accepted_tokens =
           stats.lookup_accepted - before[i].lookup_accepted;
+      AddHeadTrimCounters(*model_, before[i], stats, &step);
     }
     return steps;
   }
@@ -857,6 +884,50 @@ using Fingerprints = Qwen4CacheIdentities;
 /// What the GGUF and non-GGUF entry points share once the artifact's native
 /// context and draft path are known. `fingerprints` fills the disk cache
 /// identities the options leave empty, after the model has loaded.
+/// --vocab-trim-set and its flags (head_trim.hpp) into `model_options`.
+bool ApplyHeadTrimOptions(const ext::ParsedOptions& given,
+                          ModelOptions* model_options, std::string* error) {
+  const auto* set = ext::FindOption<std::string>(given, "--vocab-trim-set");
+  const auto* threshold =
+      ext::FindOption<double>(given, "--vocab-trim-fallback-threshold");
+  const auto flag = [&](std::string_view name) {
+    const auto* value = ext::FindOption<bool>(given, name);
+    return value != nullptr && *value;
+  };
+  const bool discard_aware = flag("--vocab-trim-discard-aware");
+  const bool skip_scored = flag("--vocab-trim-fallback-skip-scored");
+  if (threshold != nullptr && !(*threshold >= 0.0 && *threshold <= 1.0)) {
+    if (error)
+      *error = "--vocab-trim-fallback-threshold is in [0, 1]";
+    return false;
+  }
+  const float effective =
+      threshold != nullptr ? static_cast<float>(*threshold)
+                           : kHeadTrimDefaultThreshold;
+  if ((threshold != nullptr || discard_aware || skip_scored) &&
+      set == nullptr) {
+    if (error)
+      *error =
+          "--vocab-trim-fallback-threshold, --vocab-trim-discard-aware and "
+          "--vocab-trim-fallback-skip-scored need --vocab-trim-set";
+    return false;
+  }
+  if ((discard_aware || skip_scored) && !(effective > 0.0F)) {
+    if (error)
+      *error =
+          "--vocab-trim-discard-aware and --vocab-trim-fallback-skip-scored "
+          "need a fallback threshold above 0";
+    return false;
+  }
+  if (set == nullptr)
+    return true;
+  model_options->head_trim_set_path = *set;
+  model_options->head_trim_threshold = effective;
+  model_options->head_trim_discard_aware = discard_aware;
+  model_options->head_trim_skip_scored = skip_scored;
+  return true;
+}
+
 std::shared_ptr<ext::TextModelRunner> CreateRunner(
     const ext::TextRunnerOptions& options, std::uint32_t native_context,
     std::string_view no_context_error, const std::string& mtp_path,
@@ -903,20 +974,20 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           "MTP block";
     return nullptr;
   }
+  ModelOptions model_options{
+      .max_context = max_context,
+      .mtp_model_path = use_mtp ? mtp_path : std::string{},
+      .dflash_model_path =
+          use_dflash ? options.speculative.draft_model_path : std::string{},
+      .vision_model_path = options.vision_model_path,
+      .decode_concurrency = DecodeConcurrencyForSessions(options.session_count),
+      .rope_scaling = rope_scaling,
+  };
+  if (!ApplyHeadTrimOptions(options.provider_options, &model_options, error))
+    return nullptr;
   std::string load_error;
-  auto model = Model::Load(
-      options.model_path,
-      ModelOptions{
-          .max_context = max_context,
-          .mtp_model_path = use_mtp ? mtp_path : std::string{},
-          .dflash_model_path =
-              use_dflash ? options.speculative.draft_model_path : std::string{},
-          .vision_model_path = options.vision_model_path,
-          .decode_concurrency =
-              DecodeConcurrencyForSessions(options.session_count),
-          .rope_scaling = rope_scaling,
-      },
-      std::move(stages), std::move(weights), &load_error);
+  auto model = Model::Load(options.model_path, model_options, std::move(stages),
+                           std::move(weights), &load_error);
   if (!model) {
     if (error)
       *error = "Failed to load Flash-Next model: " + load_error;

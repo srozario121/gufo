@@ -24,6 +24,7 @@
 #include <tuple>
 #include <type_traits>
 #include <typeinfo>
+#include <utility>
 #include <vector>
 
 #include "q4n_mmq.h"
@@ -1234,6 +1235,21 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   s.logits =
       f32(static_cast<std::size_t>(e->options_.max_logit_rows) * c.vocab_size);
+  if (const auto* trim = model.head_trim()) {
+    // One head call carries a decode batch of 8 sessions by 8 rows or one
+    // verification chain of up to kWideRows rows; a call with more rows
+    // takes the full head (TargetHead).
+    static_assert(kWideRows <= kHeadTrimMaxRows);
+    e->head_compact_ = f32(std::size_t{kHeadTrimMaxRows} * trim->head.rows);
+    e->head_flags_ = Alloc<std::int32_t>(a, kHeadTrimMaxRows, error_msg);
+    e->head_counters_ = Alloc<unsigned long long>(a, 3, error_msg);
+    if (trim->discard_aware)
+      e->head_argmax_ = Alloc<std::int32_t>(a, kHeadTrimMaxRows, error_msg);
+    if (e->head_compact_ == nullptr || e->head_flags_ == nullptr ||
+        e->head_counters_ == nullptr ||
+        (trim->discard_aware && e->head_argmax_ == nullptr))
+      return nullptr;
+  }
   {
     void* control = nullptr;
     void* tokens = nullptr;
@@ -2459,6 +2475,98 @@ bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
     }
   }
   return true;
+}
+
+bool Executor::HeadQ6KRows(const DeviceTensor& w, const float* x, float* out,
+                           std::uint32_t n_tokens, std::uint32_t stride_out,
+                           const std::int32_t* row_ids, std::uint32_t n_rows,
+                           const std::int32_t* flags,
+                           std::string* error_msg) const {
+  // HeadQ6K's chunks, quantization and kernel; only the rows, the output
+  // stride and the flagged inputs differ.
+  constexpr std::uint32_t kRows = 8;
+  for (std::uint32_t r0 = 0; r0 < n_tokens; r0 += kRows) {
+    const std::uint32_t rows = std::min(kRows, n_tokens - r0);
+    const float* src = x + static_cast<std::size_t>(r0) * w.cols;
+    Q8Input q;
+    if (!Quantize(src, rows, w.cols, &q, error_msg))
+      return false;
+    const void* input = q.data;
+    if (input == nullptr) {
+      void* slot = s_.x_q8[q8_slot_];
+      q8_slot_ ^= 1u;
+      if (q4n_mmq_quantize_q8_1(src, slot, static_cast<int>(rows),
+                                static_cast<int>(w.cols), stream_) != 0) {
+        AssignError(error_msg, "activation quantization failed");
+        return false;
+      }
+      input = slot;
+    }
+    if (q4n_mmq_q6_K_dense_vec_rows(
+            w.data, input, out + static_cast<std::size_t>(r0) * stride_out,
+            static_cast<int>(n_rows), static_cast<int>(rows),
+            static_cast<int>(w.cols), static_cast<int>(stride_out), row_ids,
+            flags != nullptr ? flags + r0 : nullptr, stream_) != 0) {
+      AssignError(error_msg, "Q6_K trimmed head projection failed");
+      return false;
+    }
+  }
+  return true;
+}
+
+bool Executor::TargetHead(const float* x, float* out, std::uint32_t rows,
+                          bool batch, const std::int32_t* chain_tokens,
+                          std::string* error_msg) const {
+  const DeviceTensor& full = model_->output();
+  const auto* trim = model_->head_trim();
+  if (trim == nullptr || head_compact_ == nullptr || rows == 0 ||
+      rows > kHeadTrimMaxRows)
+    return batch ? DenseBatch(full, x, out, rows, error_msg)
+                 : Dense(full, x, out, rows, error_msg);
+  const std::uint32_t vocab = full.rows;
+  const std::uint32_t stride = trim->head.rows;
+  if (!HeadQ6KRows(trim->head, x, head_compact_, rows, stride, nullptr, stride,
+                   nullptr, error_msg))
+    return false;
+  ExpandHeadLogits(head_compact_, trim->inverse, out, rows, vocab, stride,
+                   stream_);
+  if (trim->threshold > 0.0F) {
+    const bool discard = chain_tokens != nullptr && head_argmax_ != nullptr &&
+                         trim->discard_aware && rows >= 2;
+    HeadConfidence(head_compact_, rows, trim->scored, stride, trim->threshold,
+                   head_flags_, head_counters_, stream_,
+                   discard ? trim->ids : nullptr,
+                   discard ? head_argmax_ : nullptr);
+    if (discard)
+      HeadChainDiscard(head_argmax_, chain_tokens, head_flags_, rows, stream_);
+    HeadCountFullRead(head_flags_, rows, head_counters_, stream_);
+    // The flagged rows re-read the full Q6_K head: every row, or only the
+    // rows the compact copy did not score (their scored values are already
+    // the full head's, bit for bit). An unflagged launch returns at once.
+    const DeviceTensor& q6k = model_->output_q6k();
+    if (!(trim->skip_scored
+              ? HeadQ6KRows(q6k, x, out, rows, vocab, trim->unscored,
+                            trim->n_unscored, head_flags_, error_msg)
+              : HeadQ6KRows(q6k, x, out, rows, vocab, nullptr, vocab,
+                            head_flags_, error_msg)))
+      return false;
+  }
+  return Check(hipGetLastError(), "trimmed head", error_msg);
+}
+
+HeadTrimStats Executor::HeadStatistics() const {
+  HeadTrimStats stats;
+  if (head_counters_ == nullptr)
+    return stats;
+  unsigned long long counters[3]{};
+  if (hipMemcpyAsync(counters, head_counters_, sizeof(counters),
+                     hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+      hipStreamSynchronize(stream_) != hipSuccess)
+    return stats;
+  stats.rows = counters[0];
+  stats.fallbacks = counters[1];
+  stats.full_reads = counters[2];
+  return stats;
 }
 
 bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
@@ -4358,6 +4466,16 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     prefetch_next_ = next;
   }
   const bool speculative = mode == ForwardMode::kVerify;
+  // Discard-aware flagging applies to this pass's head only, and only to a
+  // verification chain with several logit rows (SetHeadChainDiscard).
+  const bool head_discard = std::exchange(head_discard_, false) &&
+                            speculative && n_logits >= 2 &&
+                            head_argmax_ != nullptr;
+  struct HeadDiscardScope {
+    bool& pass;
+    ~HeadDiscardScope() { pass = false; }
+  } head_discard_scope{head_discard_pass_};
+  head_discard_pass_ = head_discard;
   PrefillPhase phase(mode == ForwardMode::kPrefill);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
@@ -4543,7 +4661,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                             (static_cast<std::uint64_t>(speculative) << 32) |
                             (static_cast<std::uint64_t>(sparse) << 33) |
                             (std::uint64_t{logits != nullptr} << 34) |
-                            (std::uint64_t{chain} << 36);
+                            (std::uint64_t{chain} << 36) |
+                            (std::uint64_t{head_discard} << 37);
   // PLE first consumes the disk rows at its injection layer. Queue the
   // preceding layers before waiting, including on captured graph replay.
   // Both pieces use the same stream and arithmetic as the unsplit graph.
@@ -5001,7 +5120,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     if (!HcMix(model_->hc_head(),
                s_.res + std::size_t{checkpoint->tokens - 1} * c.HcDim(), false,
                s_.mixed, nullptr, 1, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg) ||
+        !TargetHead(s_.mixed, s_.logits, 1, false, nullptr, error_msg) ||
         !Check(hipMemcpyAsync(checkpoint->logits.data(), s_.logits,
                               std::size_t{c.vocab_size} * sizeof(float),
                               hipMemcpyDeviceToHost, stream_),
@@ -5029,9 +5148,13 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // Only the requested tail needs the head's normalization.
     const std::size_t skip = static_cast<std::size_t>(n - n_logits);
     const DeviceMixer& head = model_->hc_head();
+    // Row j of the logits is the input token skip + j; under discard-aware
+    // flagging it is judged against the next one, the draft it verifies.
     if (!HcMix(head, s_.res + skip * c.HcDim(), false, s_.mixed, nullptr,
                n_logits, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, n_logits, error_msg)) {
+        !TargetHead(s_.mixed, s_.logits, n_logits, false,
+                    head_discard_pass_ ? s_.tokens + skip : nullptr,
+                    error_msg)) {
       return false;
     }
     if (download_logits &&

@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/models/qwen4_35b_a3b/head_trim.hpp"
 #include "src/models/qwen4_35b_a3b/kernels/rocm/kernels.hpp"
 #include "src/models/qwen4_35b_a3b/kernels/rocm/mmq/q4n_mmq.h"
 #include "src/models/qwen4_35b_a3b/weight_source.hpp"
@@ -813,6 +814,106 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
     }
   }
   draft_specials_ = std::move(specials);
+  return true;
+}
+
+bool DeviceModel::SetHeadTrim(std::span<const std::int32_t> ids,
+                              std::span<const std::int32_t> inverse,
+                              std::uint32_t padded_rows, float threshold,
+                              bool discard_aware, bool skip_scored,
+                              std::string* error_msg) {
+  const auto fail = [&](const std::string& message) {
+    if (error_msg != nullptr)
+      *error_msg = message;
+    return false;
+  };
+  const DeviceTensor& full = output_q6k_;
+  if (full.empty() || full.rows == 0 || full.format_state != nullptr ||
+      full.type != core::GgmlType::kQ6_K || full.rows != output_.rows)
+    return fail(
+        "the trimmed head needs the Q6_K output head (UD-Q4_K_XL); this "
+        "artifact's head is not Q6_K");
+  if (ids.empty() || ids.size() > padded_rows || padded_rows >= full.rows ||
+      inverse.size() != full.rows)
+    return fail("the trimmed head must leave rows out");
+  if (!std::isfinite(threshold) || threshold < 0.0F || threshold > 1.0F)
+    return fail("the trimmed head's fallback threshold must be in [0, 1]");
+  TensorRef ref;
+  ref.type = full.type;
+  ref.cols = full.cols;
+  const std::size_t row_bytes = ref.RowBytes();
+  const std::size_t head_bytes = std::size_t{padded_rows} * row_bytes;
+  std::vector<std::int32_t> unscored;
+  if (skip_scored)
+    unscored = HeadTrimUnscoredIds(inverse);
+  void* head = nullptr;
+  void* id_map = nullptr;
+  void* inverse_map = nullptr;
+  void* unscored_map = nullptr;
+  const auto release = [&] {
+    (void)hipFree(head);
+    (void)hipFree(id_map);
+    (void)hipFree(inverse_map);
+    (void)hipFree(unscored_map);
+  };
+  if (hipMalloc(&head, head_bytes + kTailMargin) != hipSuccess ||
+      hipMalloc(&id_map, ids.size_bytes()) != hipSuccess ||
+      hipMalloc(&inverse_map, inverse.size_bytes()) != hipSuccess ||
+      (!unscored.empty() &&
+       hipMalloc(&unscored_map, unscored.size() * sizeof(std::int32_t)) !=
+           hipSuccess)) {
+    release();
+    return fail("trimmed head: device allocation failed");
+  }
+  // Padding rows and the tail stay zero; the confidence kernel never reads
+  // them and the expansion never maps a token to them.
+  bool ok =
+      hipMemset(head, 0, head_bytes + kTailMargin) == hipSuccess &&
+      hipMemcpy(id_map, ids.data(), ids.size_bytes(),
+                hipMemcpyHostToDevice) == hipSuccess &&
+      hipMemcpy(inverse_map, inverse.data(), inverse.size_bytes(),
+                hipMemcpyHostToDevice) == hipSuccess &&
+      (unscored.empty() ||
+       hipMemcpy(unscored_map, unscored.data(),
+                 unscored.size() * sizeof(std::int32_t),
+                 hipMemcpyHostToDevice) == hipSuccess);
+  // One device copy per run of consecutive token IDs: the same bytes, so
+  // each compact row scores exactly as its full-head row does.
+  const auto* src = static_cast<const std::uint8_t*>(full.data);
+  auto* dst = static_cast<std::uint8_t*>(head);
+  for (const auto& run : HeadTrimRuns(ids)) {
+    if (!ok)
+      break;
+    ok = hipMemcpyAsync(dst + std::size_t{run.compact_row} * row_bytes,
+                        src + static_cast<std::size_t>(run.first_id) *
+                                  row_bytes,
+                        std::size_t{run.count} * row_bytes,
+                        hipMemcpyDeviceToDevice, nullptr) == hipSuccess;
+  }
+  if (!ok || hipDeviceSynchronize() != hipSuccess ||
+      hipGetLastError() != hipSuccess) {
+    release();
+    return fail("trimmed head: row copy failed");
+  }
+  allocations_.push_back(head);
+  allocations_.push_back(id_map);
+  allocations_.push_back(inverse_map);
+  bytes_ += head_bytes + kTailMargin + ids.size_bytes() + inverse.size_bytes();
+  if (unscored_map != nullptr) {
+    allocations_.push_back(unscored_map);
+    bytes_ += unscored.size() * sizeof(std::int32_t);
+  }
+  head_trim_.head = full;
+  head_trim_.head.data = head;
+  head_trim_.head.rows = padded_rows;
+  head_trim_.inverse = static_cast<const std::int32_t*>(inverse_map);
+  head_trim_.ids = static_cast<const std::int32_t*>(id_map);
+  head_trim_.unscored = static_cast<const std::int32_t*>(unscored_map);
+  head_trim_.n_unscored = static_cast<std::uint32_t>(unscored.size());
+  head_trim_.scored = static_cast<std::uint32_t>(ids.size());
+  head_trim_.threshold = threshold;
+  head_trim_.discard_aware = discard_aware;
+  head_trim_.skip_scored = skip_scored;
   return true;
 }
 

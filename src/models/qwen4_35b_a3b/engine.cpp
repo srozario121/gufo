@@ -5,11 +5,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <gufo/ext/families/qwen/draft_vocab/draft_vocab.hpp>
 #include <gufo/ext/gguf_reader.hpp>
+#include <iostream>
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <sstream>
 #include <type_traits>
 
 #include "src/models/qwen4_35b_a3b/continuation_hooks.hpp"
@@ -250,6 +253,11 @@ std::shared_ptr<Model> Model::Load(
     if (!m->dflash_)
       return nullptr;
   }
+  // The trimmed target head (head_trim.hpp) is set before the executor sizes
+  // its scratch; the MTP draft tables above are untouched.
+  if (!options.head_trim_set_path.empty() &&
+      !m->LoadHeadTrim(options, error_msg))
+    return nullptr;
   rocm::Executor::Options exec;
   exec.max_batch = std::min(kWidePrefillChunkTokens + kPrefillTailTokens,
                             options.max_context);
@@ -392,6 +400,48 @@ std::size_t Model::ExpandedQ8_0Tensors() const noexcept {
   return count;
 }
 
+bool Model::LoadHeadTrim(const ModelOptions& options, std::string* error_msg) {
+  const std::uint32_t vocab = device_->output().rows;
+  std::ifstream in(options.head_trim_set_path, std::ios::binary);
+  std::ostringstream text;
+  text << in.rdbuf();
+  if (!in.is_open() || in.bad()) {
+    AssignError(error_msg, "cannot read the trimmed head set file");
+    return false;
+  }
+  std::string parse_error;
+  auto ids = speculative::ParseTokenIdList(text.str(), vocab, &parse_error);
+  if (!ids) {
+    AssignError(error_msg, "trimmed head set: " + parse_error);
+    return false;
+  }
+  // Chat, thinking and tool-call markers (<tool_call> among them) and the stop
+  // tokens are always scored.
+  std::vector<std::int32_t> special;
+  for (std::uint32_t id = 0; id < vocab; ++id)
+    if (tokenizer_->IsSpecialToken(id) ||
+        tokenizer_->IsStopToken(static_cast<tokenization::TokenId>(id)))
+      special.push_back(static_cast<std::int32_t>(id));
+  const auto plan = PlanHeadTrim(vocab, *ids, special);
+  if (!device_->SetHeadTrim(plan.ids, plan.inverse, plan.padded_rows,
+                            options.head_trim_threshold,
+                            options.head_trim_discard_aware,
+                            options.head_trim_skip_scored, error_msg))
+    return false;
+  head_trimmed_ = true;
+  head_discard_aware_ =
+      options.head_trim_discard_aware && options.head_trim_threshold > 0.0F;
+  std::cerr << "[head-trim] set_ids=" << plan.from_set
+            << " special_added=" << plan.added_special
+            << " rows=" << plan.ids.size() << " padded=" << plan.padded_rows
+            << " of=" << vocab
+            << " fallback_threshold=" << options.head_trim_threshold
+            << " discard_aware=" << (head_discard_aware_ ? 1 : 0)
+            << " skip_scored=" << (options.head_trim_skip_scored ? 1 : 0)
+            << '\n';
+  return true;
+}
+
 bool Model::InDraftSubset(std::int32_t token) const {
   return token >= 0 && (static_cast<std::uint32_t>(token) < draft_prefix_ ||
                         tokenizer_->IsSpecialToken(
@@ -464,6 +514,16 @@ std::shared_ptr<mem::StateAccount> Session::StateAccount() const {
 
 std::size_t Session::AllocatedBytes() const noexcept {
   return session_->AllocatedBytes();
+}
+
+const Session::SpeculativeStats& Session::Statistics() const noexcept {
+  if (model_->head_trimmed_) {
+    const auto head = model_->executor_->HeadStatistics();
+    stats_.head_rows = head.rows;
+    stats_.head_fallbacks = head.fallbacks;
+    stats_.head_full_reads = head.full_reads;
+  }
+  return stats_;
 }
 
 NgramTotals Session::NgramRowTotals() const noexcept {
@@ -2052,6 +2112,17 @@ bool Session::DecodeStep(std::size_t max_tokens,
   auto& exec = *model_->executor_;
   if (D2Enabled())
     exec.ClearDflashFeatures(false);
+  // Discard-aware flagging (head_trim.hpp): a greedy chain verified on the
+  // device on the raw argmax never reads the rows past its first rejection.
+  // Nothing else (penalties, bias, grammar, reasoning budget) may change
+  // which token a row selects.
+  exec.SetHeadChainDiscard(model_->HeadDiscardAware() && pending.speculative &&
+                           pending.gpu_verification &&
+                           sampler.config().can_use_unmodified_argmax());
+  struct HeadDiscardReset {
+    const rocm::Executor& exec;
+    ~HeadDiscardReset() { exec.SetHeadChainDiscard(false); }
+  } head_discard_reset{exec};
   if (pending.chain.size() > exec.max_speculative()) {
     // A wide copy (PrepareDecode).
     if (!pending.gpu_verification)

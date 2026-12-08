@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "src/models/qwen4_35b_a3b/continuation_hooks.hpp"
+#include "src/models/qwen4_35b_a3b/head_trim.hpp"
 #include "src/models/qwen4_35b_a3b/kernels/rocm/blaslt.hpp"
 #include "src/models/qwen4_35b_a3b/kernels/rocm/device_model.hpp"
 #include "src/models/qwen4_35b_a3b/kernels/rocm/kernels.hpp"
@@ -504,6 +505,13 @@ public:
     std::span<const std::int32_t> tokens;
     bool speculative;
   };
+  /// The next verification Forward is one greedy chain judged on the raw
+  /// argmax, so the trimmed head may drop the fallback flags after its first
+  /// confident rejection (--vocab-trim-discard-aware; head_trim.hpp). Read and
+  /// cleared by that Forward; ignored without a trimmed head.
+  void SetHeadChainDiscard(bool on) const noexcept { head_discard_ = on; }
+  /// The trimmed head's counters since the model loaded (zero without one).
+  [[nodiscard]] HeadTrimStats HeadStatistics() const;
   /// Packs independent decode chains for shared projections. Every chain
   /// keeps its own recurrent/KV state and the decode arithmetic (<=8 rows).
   /// Logit rows remain in batch order until SelectBatchLogits is called.
@@ -776,6 +784,23 @@ private:
   /// per launch: every head row takes this one route at any batch width.
   bool HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
                std::string* error_msg) const;
+  /// HeadQ6K over `n_rows` rows of the Q6_K matrix `w` (rows `row_ids`, or
+  /// the first n_rows), input j's row r written at out[j * stride_out + r];
+  /// with `flags`, only the inputs whose flag is set
+  /// (q4n_mmq_q6_K_dense_vec_rows). A row's value is HeadQ6K's.
+  bool HeadQ6KRows(const DeviceTensor& w, const float* x, float* out,
+                   std::uint32_t n_tokens, std::uint32_t stride_out,
+                   const std::int32_t* row_ids, std::uint32_t n_rows,
+                   const std::int32_t* flags, std::string* error_msg) const;
+  /// The target output head for `rows` rows of x into full-vocabulary logits:
+  /// the full head, or with a trimmed head (DeviceModel::head_trim) the
+  /// compact rows, the expansion, and the full-head fallback of the rows
+  /// under the threshold. `chain_tokens` (device; the verification chain's
+  /// input tokens, row j judged against chain_tokens[j + 1]) turns on
+  /// discard-aware flagging. The MTP draft head never comes here.
+  bool TargetHead(const float* x, float* out, std::uint32_t rows, bool batch,
+                  const std::int32_t* chain_tokens,
+                  std::string* error_msg) const;
   /// out = (up . x) * silu(gate . x); s_.shexp_gate is scratch.
   /// With `down` (the projection that consumes the result), a wide batch
   /// leaves only that projection's staged input form (F16 rows in
@@ -1303,6 +1328,17 @@ private:
   };
   mutable PlePrefetch prefetch_;
   mutable std::span<const std::int32_t> prefetch_next_;
+  // Trimmed target head (TargetHead): compact logits of kHeadTrimMaxRows
+  // rows, the fallback flags, the rows' argmax tokens (discard-aware) and the
+  // rows / fallbacks / full reads counters.
+  float* head_compact_{nullptr};
+  std::int32_t* head_flags_{nullptr};
+  std::int32_t* head_argmax_{nullptr};
+  unsigned long long* head_counters_{nullptr};
+  mutable bool head_discard_{false};
+  /// Set by Forward for its own head call: judge the rows against the pass's
+  /// device tokens (discard-aware flagging).
+  mutable bool head_discard_pass_{false};
   // Pinned host staging the launched (or captured) work reads and writes.
   Session::Control* control_host_{nullptr};
   std::int32_t* tokens_host_{nullptr};
