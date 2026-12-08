@@ -123,6 +123,12 @@ public:
   [[nodiscard]] virtual bool reads_decode_switches() const noexcept {
     return false;
   }
+  /// Whether a speculative chain of 9..16 rows verifies in one Forward pass
+  /// (Executor::Options::wide16_verification) instead of ForwardWide's
+  /// eight-row segments. Default: no, as upstream.
+  [[nodiscard]] virtual bool wide16_verification() const noexcept {
+    return false;
+  }
 
   /// Accepts a validated trunk or draft Config. Default: its geometry is
   /// geometry(). Config::FromGguf admits every known geometry; this is

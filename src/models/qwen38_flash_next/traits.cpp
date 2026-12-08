@@ -123,6 +123,9 @@ public:
   [[nodiscard]] bool reads_decode_switches() const noexcept override {
     return true;
   }
+  [[nodiscard]] bool wide16_verification() const noexcept override {
+    return true;
+  }
 };
 
 }  // namespace

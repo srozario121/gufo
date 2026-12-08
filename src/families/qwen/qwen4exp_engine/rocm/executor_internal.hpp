@@ -112,8 +112,21 @@ struct PrefillPhase {
   }
   ~PrefillPhase() { prefill_phase = previous; }
 };
+// The widest batch the vector (decode) routes take. kVecBatch everywhere
+// except inside a Forward(kVerify) pass of 9..kWide16Rows rows (item 94, a
+// model with Options::wide16_verification), which widens it for that pass
+// only: every other route, and every pass of at most eight rows, keeps the
+// eight-row limit and its exact dispatch.
+inline thread_local std::uint32_t vector_rows = kVecBatch;
+struct VectorWidth {
+  std::uint32_t previous;
+  explicit VectorWidth(std::uint32_t rows) : previous(vector_rows) {
+    vector_rows = rows;
+  }
+  ~VectorWidth() { vector_rows = previous; }
+};
 inline bool MatrixRows(std::uint32_t rows) {
-  return prefill_phase || rows > kVecBatch;
+  return prefill_phase || rows > vector_rows;
 }
 inline bool ExpertMatrixRows(std::uint32_t rows) {
   return prefill_phase || rows > 4 * kVecBatch;

@@ -375,6 +375,11 @@ public:
     /// (decode_switches.hpp; ModelTraits::reads_decode_switches). Off: the
     /// environment is ignored and the switches stay off, as upstream.
     bool decode_switches{false};
+    /// A speculative chain of 9..kWide16Rows rows verifies in one Forward
+    /// pass (max_verify_rows()) unless GUFO_DISABLE_WIDE16 is set
+    /// (ModelTraits::wide16_verification). Off: max_verify_rows() is
+    /// max_speculative() and every scratch keeps upstream's size.
+    bool wide16_verification{false};
   };
 
   /// Target feature rows of the last pass (DFlash2): F16 [rows][5 x hidden],
@@ -745,6 +750,17 @@ public:
   [[nodiscard]] std::uint32_t max_speculative() const noexcept {
     return options_.max_speculative;
   }
+  /// The most rows one Forward(kVerify) pass takes (item 94, the 9-row
+  /// jump). A chain of 9..kWide16Rows rows verifies in one pass at the
+  /// decode arithmetic: the projections read their weights once for every
+  /// row, while attention, GatedDeltaNet and PLE run as consecutive segments
+  /// of at most eight rows, as ForwardWide's do. max_speculative() without
+  /// Options::wide16_verification, when GUFO_DISABLE_WIDE16=1, without MTP,
+  /// or below an eight-row verifier.
+  [[nodiscard]] std::uint32_t max_verify_rows() const noexcept {
+    return verify_rows_;
+  }
+  static constexpr std::uint32_t kWide16Rows = 16;
   [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
   /// The heads of every trunk layer (see DeviceModel).
   [[nodiscard]] const MixerHeads& trunk_heads() const noexcept {
@@ -1125,6 +1141,9 @@ private:
   /// Create when Options::decode_switches is set (decode_switches.hpp). Both
   /// off unless set to "1".
   DecodeSwitches decode_switches_;
+  /// max_verify_rows(), fixed in Create: the vector scratch (Q8_1 rows,
+  /// verification logits) is sized for it.
+  std::uint32_t verify_rows_{1};
   /// True only while Run records a graph. Overlapped launches check capture
   /// membership at the fork; eager/replay tests separately check the results.
   /// False on replay, which executes no host dispatch or membership queries.
