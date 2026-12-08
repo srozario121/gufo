@@ -110,6 +110,13 @@ public:
   [[nodiscard]] virtual bool reports_drafter_timing() const noexcept {
     return false;
   }
+  /// The longest MTP chain (--draft-tokens) this model accepts, at most
+  /// kMaxMtpDraftTokens (mtp_policy.hpp). Past seven, a session decoding
+  /// alone verifies its chain wide; every buffer and decision at seven or
+  /// less is upstream's. Default: seven, as upstream.
+  [[nodiscard]] virtual std::uint32_t max_mtp_draft_tokens() const noexcept {
+    return 7;
+  }
 
   /// Accepts a validated trunk or draft Config. Default: its geometry is
   /// geometry(). Config::FromGguf admits every known geometry; this is

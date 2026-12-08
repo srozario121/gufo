@@ -560,7 +560,8 @@ public:
   /// recurrent state, attention and PLE run as consecutive segments of at
   /// most eight rows, so every row has the arithmetic of an ordinary
   /// verification. Logit rows are selected as after ForwardBatch, and
-  /// Rollback() cuts the chain back to any kept prefix.
+  /// Rollback() cuts the chain back to any kept prefix. Copies, and MTP
+  /// chains of nine rows or more, verify here.
   [[nodiscard]] bool ForwardWide(Session& session,
                                  std::span<const std::int32_t> tokens,
                                  std::string* error_msg) const;

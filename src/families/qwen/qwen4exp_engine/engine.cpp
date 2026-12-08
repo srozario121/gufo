@@ -146,10 +146,17 @@ std::shared_ptr<Model> Model::Load(
     AssignError(error_msg, "MTP and DFlash2 drafters are exclusive");
     return nullptr;
   }
+  // A model's MTP limit (ModelTraits::max_mtp_draft_tokens): upstream's
+  // seven unless the model takes the longer chains (Flash-Next: fourteen).
+  const std::uint32_t draft_limit = options.traits->max_mtp_draft_tokens();
   if ((!options.mtp_model_path.empty() || !options.dflash_model_path.empty()) &&
-      options.max_draft_tokens > kMaxMtpDraftTokens) {
-    AssignError(error_msg, std::string(options.traits->display_name()) +
-                               " MTP supports at most seven draft tokens");
+      options.max_draft_tokens > draft_limit) {
+    AssignError(error_msg,
+                std::string(options.traits->display_name()) +
+                    (draft_limit == kDefaultMtpDraftTokens
+                         ? " MTP supports at most seven draft tokens"
+                         : " MTP supports at most " +
+                               std::to_string(draft_limit) + " draft tokens"));
     return nullptr;
   }
   m->options_ = options;
@@ -292,10 +299,13 @@ std::shared_ptr<Model> Model::Load(
   exec.max_batch = std::min(kWidePrefillChunkTokens + kPrefillTailTokens,
                             options.max_context);
   exec.narrow_batch = m->PrefillThroughCapacity();
+  // The verifier width stays at eight rows past a limit of seven: a longer
+  // MTP chain verifies wide (Executor::ForwardWide), so every buffer sized
+  // from these is the seven-draft one.
   exec.max_logit_rows =
       m->mtp_weights_ || m->dflash_
           ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                exec.max_batch, std::uint64_t{options.max_draft_tokens} + 1))
+                exec.max_batch, MtpVerifierRows(options.max_draft_tokens)))
           : 1;
   exec.max_speculative = exec.max_logit_rows;
   exec.max_context = options.max_context;
@@ -572,6 +582,10 @@ std::size_t Model::DeferredScratchBytes() const {
 
 void Model::LimitCopyRows(std::uint32_t rows) noexcept {
   executor_->LimitCopyRows(rows);
+}
+
+std::uint32_t Model::MaxCopyRows() const noexcept {
+  return executor_->max_copy_rows();
 }
 
 void Model::SetPrefillYield(std::size_t groups,
@@ -1750,9 +1764,18 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   const std::size_t room = ContextSize() - tokens_.size();
   const std::size_t cap =
       std::min<std::size_t>({max_tokens, room, exec.max_speculative()});
+  // Depth probe: past a limit of seven, a session decoding alone drafts up
+  // to its limit and verifies the chain wide (ForwardWide, segments of eight
+  // rows with the decode arithmetic), up to max_copy_rows(). Batched cycles
+  // (a deferred head) and copies keep the verifier width. At a limit of seven
+  // or less mtp_cap is cap.
+  const std::size_t mtp_cap = MtpChainRows(
+      cap, std::min(max_tokens, room), model_->options_.max_draft_tokens,
+      exec.max_copy_rows(), MtpEnabled() && !defer_head);
   if (exec.DynamicYarn() &&
-      !exec.SetYarnFactor(
-          *session_, exec.YarnLevelFor(tokens_.size() + cap + 1), error_msg)) {
+      !exec.SetYarnFactor(*session_,
+                          exec.YarnLevelFor(tokens_.size() + mtp_cap + 1),
+                          error_msg)) {
     return false;
   }
   // Head eligibility is speculative::DraftSubsetAllowed. Sampled cohorts are
@@ -1781,11 +1804,11 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   if (MtpEnabled() && cap > 1) {
     drafts = batch_drafts ? std::min<std::uint32_t>(*batch_drafts, cap - 1)
                           : draft_length_.Choose(
-                                static_cast<std::uint32_t>(cap - 1),
+                                static_cast<std::uint32_t>(mtp_cap - 1),
                                 static_cast<std::uint32_t>(tokens_.size()),
                                 pending->policy_concurrency);
     if (!batch_drafts && drafts != 0)
-      drafts = std::min<std::uint32_t>(static_cast<std::uint32_t>(cap - 1),
+      drafts = std::min<std::uint32_t>(static_cast<std::uint32_t>(mtp_cap - 1),
                                        model_->options_.max_draft_tokens);
   }
   const std::size_t width = (MtpEnabled() || d2) && cap > 1 ? 1 + drafts : cap;
@@ -2263,7 +2286,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
   if (D2Enabled())
     exec.ClearDflashFeatures(false);
   if (pending.chain.size() > exec.max_speculative()) {
-    // A wide copy (PrepareDecode).
+    // A wide copy, or an MTP chain past eight rows (PrepareDecode).
     if (!pending.gpu_verification)
       verify_logits_.resize(std::max(
           verify_logits_.size(), pending.chain.size() * model_->VocabSize()));

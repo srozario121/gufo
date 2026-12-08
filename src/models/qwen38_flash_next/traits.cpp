@@ -117,6 +117,9 @@ public:
   [[nodiscard]] bool reports_drafter_timing() const noexcept override {
     return true;
   }
+  [[nodiscard]] std::uint32_t max_mtp_draft_tokens() const noexcept override {
+    return 14;
+  }
 };
 
 }  // namespace

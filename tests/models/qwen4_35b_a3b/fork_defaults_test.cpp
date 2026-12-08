@@ -27,6 +27,9 @@ int main() {
     // No drafter timing on the completed log line, as upstream.
     Require(!traits.reports_drafter_timing(),
             "Qwen4 must not report drafter timing");
+    // At most seven MTP drafts, as upstream.
+    Require(traits.max_mtp_draft_tokens() == 7,
+            "Qwen4 MTP limit must stay at seven");
     std::cout << "qwen4_35b_a3b fork defaults: upstream behaviour\n";
     return 0;
   } catch (const std::exception& e) {
