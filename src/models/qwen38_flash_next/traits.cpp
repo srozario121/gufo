@@ -111,6 +111,9 @@ public:
       const noexcept override {
     return kDflash2Policy;
   }
+  [[nodiscard]] bool non_blocking_compute_streams() const noexcept override {
+    return true;
+  }
 };
 
 }  // namespace

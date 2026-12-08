@@ -281,6 +281,22 @@ struct ExecutorTestAccess {
   static bool SetDecodeOverlap(const Executor& exec, bool overlap) {
     return std::exchange(const_cast<Executor&>(exec).decode_overlap_, overlap);
   }
+  /// The compute streams are non-blocking exactly when the options ask
+  /// (Options::non_blocking_streams, a ModelTraits hook): a blocking stream
+  /// makes every launch wait on the legacy null stream's last command
+  /// (hip::Device::WaitActiveStreams); upstream's default is blocking.
+  static void RequireStreamFlags(const Executor& exec, bool non_blocking) {
+    for (const auto stream :
+         {exec.stream_, exec.side_stream_, exec.prefetch_stream_}) {
+      unsigned int flags = 0;
+      if (stream == nullptr || hipStreamGetFlags(stream, &flags) != hipSuccess)
+        throw std::runtime_error("executor stream flags unavailable");
+      if (((flags & hipStreamNonBlocking) != 0) != non_blocking)
+        throw std::runtime_error(non_blocking ? "executor stream is blocking"
+                                              : "executor stream is not the "
+                                                "upstream blocking default");
+    }
+  }
   static void RequireIdle(const Executor& exec) {
     for (const auto stream : {exec.stream_, exec.side_stream_}) {
       hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
@@ -778,6 +794,21 @@ int main(int argc, char** argv) {
         &error);
     if (!exec)
       Throw("executor", error);
+    rocm::ExecutorTestAccess::RequireStreamFlags(*exec, false);
+    {
+      auto non_blocking = Executor::Create(
+          *model, ngram.get(),
+          {.ops = &gufo::models::qwen4exp::rocm::testing::OpsForHidden(
+               config.hidden_size),
+           .max_batch = 8U,
+           .max_logit_rows = 8,
+           .max_speculative = 8,
+           .non_blocking_streams = true},
+          &error);
+      if (!non_blocking)
+        Throw("non-blocking executor", error);
+      rocm::ExecutorTestAccess::RequireStreamFlags(*non_blocking, true);
+    }
     if (router_only) {
       InvalidRouterChecks(*exec, *model);
       rocm::ExecutorTestAccess::CheckPartialRoutes(*exec);

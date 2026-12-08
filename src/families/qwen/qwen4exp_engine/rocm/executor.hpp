@@ -363,6 +363,13 @@ public:
     /// Wide prefill passes keep the residual as BF16 between their combines
     /// (ModelTraits::bf16_prefill_residual).
     bool bf16_prefill_residual{false};
+    /// stream_, side_stream_ and prefetch_stream_ are hipStreamNonBlocking
+    /// (ModelTraits::non_blocking_compute_streams): no launch waits on the
+    /// legacy null stream's last command. Create then synchronizes the
+    /// device before the first pass, and RestoreSnapshot's non-forked upload
+    /// runs on stream_ and synchronizes it. Off: blocking streams, as
+    /// upstream.
+    bool non_blocking_streams{false};
   };
 
   /// Target feature rows of the last pass (DFlash2): F16 [rows][5 x hidden],

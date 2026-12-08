@@ -97,6 +97,13 @@ public:
   [[nodiscard]] virtual bool bf16_prefill_residual() const noexcept {
     return false;
   }
+  /// Whether the executor's compute, side and prefetch streams are created
+  /// non-blocking, with the null-stream work they read fenced explicitly
+  /// (Executor::Options::non_blocking_streams). Kernels, their order and
+  /// their results are unchanged. Default: blocking, as upstream.
+  [[nodiscard]] virtual bool non_blocking_compute_streams() const noexcept {
+    return false;
+  }
 
   /// Accepts a validated trunk or draft Config. Default: its geometry is
   /// geometry(). Config::FromGguf admits every known geometry; this is

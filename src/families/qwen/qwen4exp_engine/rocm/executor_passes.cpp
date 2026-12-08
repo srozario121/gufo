@@ -1679,6 +1679,14 @@ bool Executor::RestoreSnapshot(Session& session,
       fork_transfer->Enqueue(device, source, bytes, kind);
       return true;
     }
+    // Non-blocking compute streams do not order against the legacy null
+    // stream: upload on stream_ and synchronize it, as the synchronous
+    // hipMemcpy did.
+    if (options_.non_blocking_streams)
+      return Check(hipMemcpyAsync(device, source, bytes, hipMemcpyHostToDevice,
+                                  stream_),
+                   what, error_msg) &&
+             Check(hipStreamSynchronize(stream_), what, error_msg);
     return Check(hipMemcpy(device, source, bytes, hipMemcpyHostToDevice), what,
                  error_msg);
   };
