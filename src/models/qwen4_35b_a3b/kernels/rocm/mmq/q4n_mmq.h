@@ -57,6 +57,14 @@ int q4n_mmq_q6_K_dense_vec_rows(const void* W, const void* X_q8, float* out,
                                 const int32_t* row_ids, const int32_t* flags,
                                 hipStream_t stream);
 
+// The trimmed head over a Q8_0 head, 1-8 caller-quantized rows, as
+// q4n_mmq_q6_K_dense_vec_rows: a row's value is the one
+// q4n_mmq_q8_0_dense_vec_preq computes for an ungated head of >= 65 rows.
+int q4n_mmq_q8_0_dense_vec_rows(const void* W, const void* X_q8, float* out,
+                                int M, int N, int K, int stride_out,
+                                const int32_t* row_ids, const int32_t* flags,
+                                hipStream_t stream);
+
 // One caller-quantized row of the Q4_K draft head through its two-bit
 // sketch (mul_mat_vec_q4k_sketch_dispatch): rows within `margin` of the
 // largest sketch logit get the exact q4n_mmq_q4_K_dense_vec_preq logit.

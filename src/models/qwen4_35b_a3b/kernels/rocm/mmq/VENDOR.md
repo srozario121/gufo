@@ -27,3 +27,8 @@ trimmed head (`head_trim.hpp`) through `q4n_mmq_q6_K_dense_vec_rows`: a launch
 may read chosen weight rows, write only flagged inputs and use its own output
 stride, with each row's arithmetic unchanged, so a row scores bit-identically
 whichever rows a launch reads.
+`mul_mat_vec_q8` and `mul_mat_vec_q8_ahead` take a `head_rows` template switch
+(default off, so every existing instantiation is unchanged) for the trimmed
+Q8_0 head: `q4n_mmq_q8_0_dense_vec_rows` launches the same ungated kernel
+choice as `mul_mat_vec_q8_dispatch` for 1-8 inputs, over chosen rows and
+flagged inputs, with the per-row arithmetic unchanged.

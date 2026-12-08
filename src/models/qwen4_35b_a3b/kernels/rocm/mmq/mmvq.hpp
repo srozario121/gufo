@@ -40,6 +40,14 @@ void mul_mat_vec_q4k_dense_dispatch(const void* weights,
                                     const block_q8_1* input, float* output,
                                     int k, int rows, int tokens,
                                     int input_stride, hipStream_t stream);
+// The trimmed head over Q8_0 rows (1..8 inputs): mul_mat_vec_q8_dispatch's
+// ungated kernels with weight rows row_ids (null: 0..rows-1), only flagged
+// inputs stored, input j's row r at output[j * stride_out + r].
+void mul_mat_vec_q8_head_dispatch(const void* weights, const block_q8_1* input,
+                                  float* output, int k, int rows, int tokens,
+                                  int input_stride, int stride_out,
+                                  const int32_t* row_ids, const int32_t* flags,
+                                  hipStream_t stream);
 // `stride_out` <= 0 is `rows`; see mul_mat_vec_q6k_dense for `row_ids` and
 // `flags`.
 void mul_mat_vec_q6k_dense_dispatch(const void* weights,
