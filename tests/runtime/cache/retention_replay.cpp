@@ -109,10 +109,10 @@ int main(int argc, char** argv) {
       const auto common =
           index.CommonPrefixTokens({{1}, tokens, InputIdentity(count)});
       // The server keeps as many grid points as its budget allows.
-      const auto candidates = PlanCaptures(
-          adapter, *slot,
-          {count, reused, stable, common, true, true, retained,
-           GridLimit(budget, fixed)});
+      const auto candidates =
+          PlanCaptures(adapter, *slot,
+                       {count, reused, stable, common, true, true, retained,
+                        GridLimit(budget, fixed)});
       // Candidate handles are selection readers, not retention owners. The
       // selected source remains protected by its ID throughout this request;
       // release lookup pins before admission so victims can reclaim storage.
