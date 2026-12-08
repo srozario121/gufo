@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -21,6 +22,7 @@
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/host.hpp"
 #include "gufo/ext/host_budget.hpp"
+#include "gufo/ext/options.hpp"
 #include "gufo/ext/sha256.hpp"
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
 #include "src/families/qwen/qwen4exp_engine/continuation_adapter.hpp"
@@ -898,6 +900,33 @@ namespace {
 
 using Fingerprints = Qwen4expCacheIdentities;
 
+/// --mtp-draft-vocab-prefix and --mtp-draft-vocab-set, which only models
+/// that declare them in their extension.json accept (Flash-Next); absent,
+/// the model options keep upstream's draft head.
+bool ApplyDraftVocabOptions(const ext::ParsedOptions& given, bool use_mtp,
+                            ModelOptions* model_options, std::string* error) {
+  const auto* prefix =
+      ext::FindOption<std::int64_t>(given, "--mtp-draft-vocab-prefix");
+  const auto* set =
+      ext::FindOption<std::string>(given, "--mtp-draft-vocab-set");
+  if (prefix == nullptr && set == nullptr)
+    return true;
+  if (!use_mtp ||
+      (prefix != nullptr &&
+       (*prefix < 0 || *prefix > std::numeric_limits<std::uint32_t>::max()))) {
+    if (error)
+      *error =
+          "--mtp-draft-vocab-prefix and --mtp-draft-vocab-set need "
+          "--speculative mtp and a 32-bit prefix";
+    return false;
+  }
+  if (prefix != nullptr)
+    model_options->draft_vocab_prefix = static_cast<std::uint32_t>(*prefix);
+  if (set != nullptr)
+    model_options->draft_vocab_set_path = *set;
+  return true;
+}
+
 /// What the GGUF and non-GGUF entry points share once the artifact's native
 /// context and draft path are known. `fingerprints` fills the disk cache
 /// identities the options leave empty, after the model has loaded.
@@ -948,22 +977,24 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           " MTP decoding requires --mtp-model or a GGUF with its MTP block";
     return nullptr;
   }
+  ModelOptions model_options{
+      .max_context = max_context,
+      .mtp_model_path = use_mtp ? mtp_path : std::string{},
+      .dflash_model_path =
+          use_dflash ? options.speculative.draft_model_path : std::string{},
+      .vision_model_path = options.vision_model_path,
+      .decode_concurrency = DecodeConcurrencyForSessions(options.session_count),
+      .rope_scaling = rope_scaling,
+      .traits = &traits,
+      .ops = &ops,
+  };
+  // Before the weights load, as the serve flags' own validation is.
+  if (!ApplyDraftVocabOptions(options.provider_options, use_mtp, &model_options,
+                              error))
+    return nullptr;
   std::string load_error;
-  auto model = Model::Load(
-      options.model_path,
-      ModelOptions{
-          .max_context = max_context,
-          .mtp_model_path = use_mtp ? mtp_path : std::string{},
-          .dflash_model_path =
-              use_dflash ? options.speculative.draft_model_path : std::string{},
-          .vision_model_path = options.vision_model_path,
-          .decode_concurrency =
-              DecodeConcurrencyForSessions(options.session_count),
-          .rope_scaling = rope_scaling,
-          .traits = &traits,
-          .ops = &ops,
-      },
-      std::move(stages), std::move(weights), &load_error);
+  auto model = Model::Load(options.model_path, model_options, std::move(stages),
+                           std::move(weights), &load_error);
   if (!model) {
     if (error)
       *error = "Failed to load " + name + " model: " + load_error;
