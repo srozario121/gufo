@@ -997,6 +997,31 @@ private:
   bool DefaultMtpHead(const DeviceMixer& head, const float* res, bool token,
                       bool candidates, const Session* draft,
                       std::string* error_msg) const;
+  /// One eight-row segment of a 9..kWide16Rows-row Forward verification:
+  /// rows [first, first + count) start at position `start` with `blocks`
+  /// pooled indexer blocks, exactly as consecutive verification passes of
+  /// at most eight rows would (ForwardWide's segments). Segment 0 reads the
+  /// session's control; segment 1 reads wide_controls_ + 1.
+  struct VerifySegment {
+    std::uint32_t first{0}, count{0}, start{0}, blocks{0};
+    bool sparse{false};
+    std::uint32_t complete{0};
+    Session::Control* control{nullptr};
+  };
+  /// The segments of the Forward pass being queued, or none (count 0) for a
+  /// pass of at most eight rows (every pass without
+  /// Options::wide16_verification).
+  mutable std::array<VerifySegment, kWide16Rows / 8> verify_segments_{};
+  mutable std::uint32_t verify_segment_count_{0};
+  /// Pinned staging for segment 1's control (graph nodes read it).
+  mutable Session::Control* verify_controls_host_{nullptr};
+  /// A layer's PLE step, attention or GatedDeltaNet over the segments of a
+  /// 9-16-row Forward verification: projections once over every row, the
+  /// recurrent and attention cores per segment.
+  bool WideVerifyPle(const DeviceLayer& l, Session& session,
+                     bool embeddings_ready, std::string* error_msg) const;
+  bool WideVerifyMixer(const DeviceLayer& l, std::uint32_t il,
+                       Session& session, std::string* error_msg) const;
   /// Enqueues one trunk batch (control and token upload through logits).
   bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,
                    bool download_logits, bool speculative, bool sparse,
