@@ -328,8 +328,8 @@ inline std::string GenerationLogDetails(
   // Drafter timing: absent, not zero, for a request that did not speculate
   // or whose runner does not time its drafter.
   if (result.draft_rounds > 0 && !result.drafter.empty())
-    out << " draft_ms=" << result.draft_ms
-        << " verify_ms=" << result.verify_ms << " drafter=" << result.drafter;
+    out << " draft_ms=" << result.draft_ms << " verify_ms=" << result.verify_ms
+        << " drafter=" << result.drafter;
   if (result.component_cache)
     out << " cache_schema=component-cache-v1 cache_reuse="
         << result.component_cache->reuse
