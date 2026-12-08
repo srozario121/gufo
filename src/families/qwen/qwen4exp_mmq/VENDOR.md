@@ -22,3 +22,11 @@ that links this tier (`tests/models/qwen38_flash_next/` and
 The routed GEMM test compares supported formats against a floating-point
 reference and checks the paired adapter against two separate projections.
 Build and validate through Nix as described in `AGENTS.md`.
+
+Gufo additions: `mul_mat_vec_q6k_dense_rows` (`qwen4exp_mmq_q6_K_dense_vec_rows`)
+is a copy of the Q6_K output-head kernel `mul_mat_vec_q6k_dense` (#1696's
+two rows per wave) for the trimmed head's fallback
+(`qwen4exp_engine/head_trim.hpp`): a launch may read chosen weight rows,
+write only flagged inputs and use its own output stride, with each row's
+arithmetic unchanged, so a row scores bit-identically to the head kernel.
+The head kernel itself is unchanged; keep the copy in step with it.

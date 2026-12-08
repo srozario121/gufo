@@ -47,6 +47,16 @@ int qwen4exp_mmq_q4_K_dense_vec_preq(const void* W, const void* X_q8, float* out
 int qwen4exp_mmq_q6_K_dense_vec_preq(const void* W, const void* X_q8, float* out,
                                 int M, int N, int K, hipStream_t stream);
 
+// The same projection over chosen weight rows (the trimmed head's fallback,
+// qwen4exp_engine/head_trim.hpp): slot b reads row row_ids[b] (null: row b)
+// of W, M slots in all; only inputs j with flags[j] != 0 (null: all) are
+// written, and row r of input j lands at out[j * stride_out + r]. A row's
+// value is the one qwen4exp_mmq_q6_K_dense_vec_preq computes, bit for bit.
+int qwen4exp_mmq_q6_K_dense_vec_rows(const void* W, const void* X_q8,
+                                     float* out, int M, int N, int K,
+                                     int stride_out, const int32_t* row_ids,
+                                     const int32_t* flags, hipStream_t stream);
+
 // One caller-quantized row of the Q4_K draft head through its two-bit
 // sketch (mul_mat_vec_q4k_sketch_dispatch): rows within `margin` of the
 // largest sketch logit get the exact qwen4exp_mmq_q4_K_dense_vec_preq logit.
