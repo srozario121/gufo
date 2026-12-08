@@ -126,6 +126,21 @@ set_tests_properties(qwen4exp.blaslt_ops PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
 add_dependencies(qwen4exp_tests qwen4exp_blaslt_ops_test)
 
+# The trimmed output head's kernels (head_trim_kernels.hpp) against host
+# references and the dense head. The file keeps the replaced fallback kernel
+# as its reference: device code, so HIP-Clang compiles it, with the kernel
+# library's floating-point flags so the bit comparisons hold.
+add_executable(qwen4exp_head_trim_ops_test head_trim_ops_test.cpp)
+set_source_files_properties(head_trim_ops_test.cpp PROPERTIES LANGUAGE HIP
+  COMPILE_OPTIONS
+  "${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-command-line-argument")
+target_include_directories(qwen4exp_head_trim_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_head_trim_ops_test PRIVATE qwen4exp_test_hip)
+add_test(NAME qwen4exp.head_trim_ops COMMAND qwen4exp_head_trim_ops_test)
+set_tests_properties(qwen4exp.head_trim_ops PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
+add_dependencies(qwen4exp_tests qwen4exp_head_trim_ops_test)
+
 add_executable(qwen4exp_hc_mix_ops_test hc_mix_ops_test.cpp)
 target_include_directories(qwen4exp_hc_mix_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_hc_mix_ops_test PRIVATE qwen4exp_test_hip)
