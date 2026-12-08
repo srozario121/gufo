@@ -117,6 +117,12 @@ public:
   [[nodiscard]] virtual std::uint32_t max_mtp_draft_tokens() const noexcept {
     return 7;
   }
+  /// Whether the executor reads the GUFO_DISABLE_DECODE_* diagnostic
+  /// switches (qwen4exp_engine/decode_switches.hpp) and logs them at
+  /// startup. Default: no, as upstream; the environment is ignored.
+  [[nodiscard]] virtual bool reads_decode_switches() const noexcept {
+    return false;
+  }
 
   /// Accepts a validated trunk or draft Config. Default: its geometry is
   /// geometry(). Config::FromGguf admits every known geometry; this is

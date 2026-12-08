@@ -36,6 +36,8 @@ add_qwen38_flash_next_test(mtp_sampling
 # (tests/families/qwen/qwen4exp/upstream_mtp_policy.hpp).
 add_qwen38_flash_next_test(mtp_depth
   "gufo_qwen38_flash_next;gufo_qwen_qwen4exp_engine_host" "cpu")
+# GUFO_DISABLE_DECODE_* parsing and the startup line (decode_switches.hpp).
+add_qwen38_flash_next_test(decode_switches gufo_qwen_qwen4exp_engine_host "cpu")
 
 if (ENGINE_ENABLE_HIP)
   add_library(qwen38_flash_next_test_hip INTERFACE)
@@ -116,11 +118,27 @@ if (ENGINE_ENABLE_HIP)
     depth_session_test.cpp)
   target_link_libraries(qwen38_flash_next_depth_session_test PRIVATE
     qwen38_flash_next_test_hip)
+  # GUFO_DISABLE_DECODE_GRAPHS / GUFO_DISABLE_DECODE_OVERLAP leave decoding
+  # exact at limits 7 and 14 (decode_switches.hpp). Built with
+  # qwen38_flash_next_model_tests; needs the same model variables and is
+  # skipped without them.
+  add_executable(qwen38_flash_next_decode_switch_session_test EXCLUDE_FROM_ALL
+    decode_switch_session_test.cpp)
+  target_link_libraries(qwen38_flash_next_decode_switch_session_test PRIVATE
+    qwen38_flash_next_test_hip)
+  add_test(NAME qwen38_flash_next.decode_switch_session
+    COMMAND qwen38_flash_next_decode_switch_session_test)
+  set_tests_properties(qwen38_flash_next.decode_switch_session PROPERTIES
+    LABELS "qwen38_flash_next;hip;gpu;gfx1151;external-model"
+    SKIP_RETURN_CODE 77
+    RUN_SERIAL TRUE
+    TIMEOUT 1800)
   add_custom_target(qwen38_flash_next_model_tests
     DEPENDS qwen38_flash_next_session_test qwen38_flash_next_snapshot_test
       qwen38_flash_next_continuation_adapter_test
       qwen38_flash_next_layered_prefill_test
       qwen38_flash_next_stage_seam_test
-      qwen38_flash_next_depth_session_test)
+      qwen38_flash_next_depth_session_test
+      qwen38_flash_next_decode_switch_session_test)
 
 endif()

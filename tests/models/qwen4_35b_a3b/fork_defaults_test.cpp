@@ -112,6 +112,9 @@ int main() {
     // At most seven MTP drafts, as upstream.
     Require(traits.max_mtp_draft_tokens() == 7,
             "Qwen4 MTP limit must stay at seven");
+    // The GUFO_DISABLE_DECODE_* switches are ignored, and no startup line.
+    Require(!traits.reads_decode_switches(),
+            "Qwen4 must not read the decode switches");
     Require(fork::MtpVerifierRows(traits.max_mtp_draft_tokens()) ==
                 traits.max_mtp_draft_tokens() + 1,
             "Qwen4 verifier width must stay limit + 1");

@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "src/families/qwen/kernels/ops/token.hpp"
+#include "src/families/qwen/qwen4exp_engine/decode_switches.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/blaslt.hpp"
@@ -370,6 +371,10 @@ public:
     /// runs on stream_ and synchronizes it. Off: blocking streams, as
     /// upstream.
     bool non_blocking_streams{false};
+    /// Read the GUFO_DISABLE_DECODE_* switches once in Create and log them
+    /// (decode_switches.hpp; ModelTraits::reads_decode_switches). Off: the
+    /// environment is ignored and the switches stay off, as upstream.
+    bool decode_switches{false};
   };
 
   /// Target feature rows of the last pass (DFlash2): F16 [rows][5 x hidden],
@@ -1116,6 +1121,10 @@ private:
   /// whole shared expert takes (issue #1107). Create measures both layouts
   /// (CalibrateDecodeOverlap). Wide and prefill passes always overlap.
   bool decode_overlap_{false};
+  /// GUFO_DISABLE_DECODE_GRAPHS / GUFO_DISABLE_DECODE_OVERLAP, read once in
+  /// Create when Options::decode_switches is set (decode_switches.hpp). Both
+  /// off unless set to "1".
+  DecodeSwitches decode_switches_;
   /// True only while Run records a graph. Overlapped launches check capture
   /// membership at the fork; eager/replay tests separately check the results.
   /// False on replay, which executes no host dispatch or membership queries.

@@ -328,6 +328,7 @@ std::shared_ptr<Model> Model::Load(
   }
   exec.bf16_prefill_residual = options.traits->bf16_prefill_residual();
   exec.non_blocking_streams = options.traits->non_blocking_compute_streams();
+  exec.decode_switches = options.traits->reads_decode_switches();
   exec.ops = options.ops;
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);

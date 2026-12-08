@@ -489,6 +489,28 @@ GUFO_DISPATCH_TELEMETRY=1 ./build/gpu-test/gufo-kernel-bench ...
 Telemetry is diagnostic JSONL. It records semantic dispatch decisions and
 must not contain prompts, tokens, model paths, or machine identity.
 
+### Qwen3.8 Flash-Next decode graph and overlap switches
+
+```sh
+GUFO_DISABLE_DECODE_GRAPHS=1 ./result/bin/gufo serve ...   # no decode graphs
+GUFO_DISABLE_DECODE_OVERLAP=1 ./result/bin/gufo serve ...  # no side stream
+```
+
+Diagnostic switches for the Flash-Next target passes of at most eight rows
+(decode and MTP verification), read once when the executor is created
+(`src/families/qwen/qwen4exp_engine/decode_switches.hpp`), only for a model
+whose traits read them (`ModelTraits::reads_decode_switches`: Flash-Next;
+Qwen4-35B-A3B ignores the environment and prints no line).
+`GUFO_DISABLE_DECODE_GRAPHS=1` runs those passes eagerly: none is captured or
+replayed (MTP draft-head graphs are unchanged).
+`GUFO_DISABLE_DECODE_OVERLAP=1` keeps their shared expert on the main stream
+and turns the weight prefetch off with it, so no capture forks a second
+stream; the overlap is still calibrated at startup. Unset or `0` changes
+nothing; any other value refuses to load. Each executor prints one
+`[decode-switches]` line to stderr with the active values and the calibrated
+and used overlap layouts. The outputs are exact either way
+(`qwen38_flash_next.decode_switch_session`); only speed changes.
+
 ### Qwen3.8 Flash-Next non-blocking compute streams
 
 The shared qwen4exp executor's `stream_`, `side_stream_` and `prefetch_stream_`
