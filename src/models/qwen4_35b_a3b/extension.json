@@ -140,6 +140,12 @@
       "ctest": "qwen4_35b_a3b\\.probe",
       "check_pr": true,
       "windows_build": true
+    },
+    {
+      "target": "qwen4_35b_a3b_head_trim_test",
+      "ctest": "qwen4_35b_a3b\\.head_trim",
+      "check_pr": true,
+      "windows_build": true
     }
   ],
   "test_labels": [
