@@ -1,5 +1,6 @@
 #include "src/serving/text/text_serve_launch.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <iostream>
@@ -109,10 +110,15 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
                  "event=deprecated_option option=--prefill-chunk "
                  "action=ignored reason=layered_prefill");
   }
-  // Each model sets its draft settings (TextSpeculativeDefaults).
+  // Each model sets its draft settings (TextSpeculativeDefaults), except
+  // that --draft-tokens sets the flash-next-q4 draft limit (below).
+  if (config.draft_tokens_given)
+    Logger::Info("speculative",
+                 "event=draft_tokens option=--draft-tokens "
+                 "action=honoured_for=flash-next-q4 value=" +
+                     std::to_string(config.draft_tokens));
   for (const auto& [option, given] :
-       {std::pair{"--draft-tokens", config.draft_tokens_given},
-        std::pair{"--min-draft-tokens", config.min_draft_tokens_given},
+       {std::pair{"--min-draft-tokens", config.min_draft_tokens_given},
         std::pair{"--draft-policy", config.draft_policy_given}}) {
     if (given) {
       Logger::Warn("speculative",
@@ -261,8 +267,15 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
             if (info.id == provider.id)
               provider_uses_hip = info.uses_hip;
           }
+          // --draft-tokens reaches Flash-Next (the engine refuses a limit
+          // above fourteen).
+          SpeculativeFlags flags;
+          if (provider.id == "flash-next-q4" && config.draft_tokens_given)
+            flags.max_draft_tokens = static_cast<std::uint32_t>(
+                std::min<std::size_t>(config.draft_tokens,
+                                      std::numeric_limits<std::uint32_t>::max()));
           ApplySpeculativeSettings(
-              ResolveSpeculativeSettings(provider, speculative_backend, {}),
+              ResolveSpeculativeSettings(provider, speculative_backend, flags),
               &options->speculative);
           loaded_speculative = options->speculative;
           return true;

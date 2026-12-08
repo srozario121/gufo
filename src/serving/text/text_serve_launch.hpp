@@ -59,7 +59,10 @@ struct TextServeConfig {
   /// Deprecated options given on the command line; each is logged and
   /// ignored.
   bool prefill_chunk_given = false;
+  /// `--draft-tokens`: the flash-next-q4 draft limit when given (MTP 1..14,
+  /// DFlash2 1..7; the runner and engine refuse values outside them).
   bool draft_tokens_given = false;
+  std::size_t draft_tokens = 7;
   bool min_draft_tokens_given = false;
   bool draft_policy_given = false;
   /// `--version` text the server reports for the loaded artifact.
