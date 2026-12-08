@@ -20,10 +20,16 @@ and batch controllers decide exactly as v0.41.0's
 | `max_mtp_draft_tokens` | 7 | 14 | C: --draft-tokens limit, [mtp-depth] line, served limit |
 | `reads_decode_switches` | false | true | D: GUFO_DISABLE_* env and the startup line |
 | `wide16_verification` | false | true | E: max_verify_rows, scratch sizes, vector_rows, the one-pass Forward and its graphs, the engine route |
+| `head_trim_drafts_compact` | false | true | F/I: under an opt-in trimmed head, whether the MTP draft reads the compact rows (Qwen4 keeps its draft tables) |
 
-Options declared only in Flash-Next's extension.json (C:
-`--mtp-draft-vocab-prefix/-set`) and the serve launch's `provider.id ==
-"flash-next-q4"` test (C: `--draft-tokens`) gate the rest.
+Options declared per model in extension.json gate the rest: C's
+`--mtp-draft-vocab-prefix/-set` (Flash-Next only), F's ten `--vocab-trim-*`
+options (Flash-Next) and I's four (`-set`, `-fallback-threshold`,
+`-discard-aware`, `-fallback-skip-scored`; Qwen4), plus the serve launch's
+`provider.id == "flash-next-q4"` test (C: `--draft-tokens`). Without a
+trimmed head, `HeadProject` is the `Dense`/`DenseBatch` call on
+`model_->output()` it replaces (Qwen4's Q6_K route keys on that tensor), the
+MTP heads keep v0.41.0's code, and every head mode is inline.
 
 ## Progress (2026-12-08, offline)
 
@@ -35,11 +41,10 @@ Options declared only in Flash-Next's extension.json (C:
 | C MTP depth/cap | 08-12, 45, 46, 48, 50 | done; 13 (style) left to the formatter |
 | D decode switches | 14-16 | done, gated |
 | E wide16 | 17-19, 34-38 | done, gated (one-pass Forward and its graphs in executor_passes.cpp; engine route; tests; 37 without the head mode, which F adds back) |
-| E wide16 | 39, 40 | NOT STARTED: both need F's lazy head rows (head_first_row_, the 12-row lazy-head test) |
+| E wide16 | 33, 39, 40 | done after F |
 | E wide16 | 42 | style: left to the formatter |
-| F trimmed head | 23-32, 43, 47 | NOT STARTED |
-| E/F | 33 | NOT STARTED (needs F's head mode) |
-| I Qwen4 trim | 55-59 | NOT STARTED (54 dropped: #1657 is in v0.41.0) |
+| F trimmed head | 23-32, 43, 47 | done in three logical steps (host parts and runner counters; kernels in a new kernels_head_trim.hip.cpp; device/executor/engine/runner, as of the served line), then 47 |
+| I Qwen4 trim | 55-59 | done: 55 (runs and references into the shared head_trim.hpp), 56 (a copy of #1696's Q6_K head kernel over chosen rows and flagged inputs, the head kernel untouched), 57+58+59 (Q6_K compact projection through HeadQ6K, Q6_K fallback through the copy; Q8_0 heads take F's shared path). 54 dropped: #1657 is in v0.41.0 |
 | G chores | 20, 41, 44, 49, 53 | this file replaces 20/41/49; caps (44, 53) not needed so far |
 
 Departure from the v0.40 port (09): `MtpLengthState` keeps upstream's seven
@@ -55,7 +60,8 @@ model's continuation identity fixtures change.
 - Hand-built CPU tests (g++, `-UNDEBUG`, unresolved symbols ignored, under
   `systemd-run --scope MemoryMax=3G nice 19 taskset 8-11`): cache_retention,
   qwen_draft_vocab, qwen38_flash_next.mtp_depth, qwen38_flash_next
-  .decode_switches, qwen4_35b_a3b.fork_defaults: pass.
+  .decode_switches, qwen4_35b_a3b.fork_defaults, qwen4_35b_a3b.head_trim:
+  pass. qwen38_flash_next.head_trim needs the Rust sampler: not run.
 - Not runnable here (Rust sampler or codec, or GPU): mtp_sampling (both
   models), component_text_cache, openai_chat (DrafterTiming), cli_parity,
   every GPU test.
@@ -72,6 +78,15 @@ nix shell --inputs-from . nixpkgs#clang-tools -c python3 tools/ci/check-format.p
 cmake --preset cpu-test && cmake --build --preset pr
 ctest --preset cpu-test -R 'qwen4_35b_a3b\.|qwen38_flash_next\.|qwen4exp\.|cache_retention|component_text_cache|openai_chat|text_generation_scheduler|serve_cli|cli_parity|gufo_help|qwen_draft_vocab'
 ```
+
+GPU, trimmed head (new on v0.41): `qwen4exp.head_trim_ops` (the shared
+kernels; FullHeadRead against v0.41.0's Q8_0 Dense bit for bit, which also
+covers Qwen4's UD-Q8_K_XL head at 2048 columns), the Q6_K rows check in
+`qwen4exp.routed_wmma_ops`, `qwen4exp.lazy_head_after_batch`, and the
+trimmed head's rows against the full head in passes past eight rows (#1679's
+F16 WMMA route takes Q8_0 heads of at least 2048 rows there: a compact copy
+must score each row as the full head does). Then w257 L1-L4 on both Qwen4
+heads.
 
 GPU (window 1 in PLAN.md section 5): `qwen4exp.wide_verification` (stream
 flags both ways; its executor sets Flash-Next's decode_switches and
