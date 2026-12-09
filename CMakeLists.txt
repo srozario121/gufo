@@ -590,6 +590,7 @@ add_library(gufo_http STATIC
   src/protocol/websocket/cpp/websocket.cpp
   src/serving/audio/asr_websocket.cpp
   src/serving/audio/voice_websocket.cpp
+  src/serving/audio/voice_chain.cpp
   src/serving/audio/voice_page.cpp
   src/serving/decision/decision_service.cpp
   src/serving/audio/tts_websocket.cpp
