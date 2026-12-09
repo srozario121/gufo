@@ -118,6 +118,42 @@ remaining check-pr targets, and every HIP target (no HIP compile here).
   and greedy text on the same fixtures, and the UD-Q8_K_XL trimmed head (row
   189 above included) must keep the scored tokens' logits bit for bit.
 
+## GPU window 1 (2026-12-09, port image v041port-272ba7f1943a)
+
+The port image (272ba7f1) against the stock image above, on the GPU, with
+the gpu-test tree built offline (stage a) for the op and session tests.
+
+- w041gpu (08:14Z), P2, every fork feature at its default, stock vs port:
+  5/5 bit-equal logprob rows and the same greedy text. This covers
+  Flash-Next UD-Q4_K_XL with MTP off and on, Qwen4 UD-Q4_K_XL with MTP off
+  and on, and Qwen4 UD-Q8_K_XL with MTP off.
+- w041gpu, P3, port only:
+  - Flash-Next `--draft-tokens 14` with wide16 against
+    `GUFO_DISABLE_WIDE16=1`: bit-equal, same greedy text.
+  - Flash-Next d14 with config G's trimmed head (48696 ids): trim OK
+    against the untrimmed run.
+  - Qwen4 UD-Q4_K_XL MTP with the trimmed Q6_K head (qwen4-u10-union, 91617
+    ids): trim OK.
+  - The Qwen4 UD-Q8_K_XL trim leg used `--speculative off`, which the
+    runner refuses: `--vocab-trim-set` needs mtp or dflash2. This was
+    reproduced on the CPU.
+- w041gpu-r (08:33Z): Qwen4 UD-Q8_K_XL with MTP, untrimmed against the
+  dedicated trimmed Q8_0 head (91617 ids): trim OK on 4 rows, same greedy
+  text, the `<tool_call>` logprob -0.00177 in both.
+- P1/P4 (the gpu-test tree in the pinned nix container) failed in w041gpu
+  with a 24g memory cap, and in w041gpu-r2 uncapped at 118 GiB available,
+  the same way both times:
+  - P1: 0/21, at the first HIP call ("out of memory", "invalid argument").
+  - P4: "weight upload staging allocation failed".
+  - The cgroup memory cap is therefore not the cause.
+  - The test binaries load the same ROCr, HIP and hipBLASLt store paths as
+    the image (ldd).
+  - Leading cause: the saved dev environment (gpu-env.sh) exports
+    TMPDIR=/tmp/nix-shell.r3vIrV, which does not exist in the container.
+    ROCr creates its code-object temp files under $TMPDIR (getenv TMPDIR,
+    /tmp fallback, mkstemp `_XXXXXX`), so HIP init fails. To be confirmed
+    by the next window's probe.
+
 ## Still to run (nix host or devlab, one gate at a time)
 
 ```sh
