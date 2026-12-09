@@ -70,7 +70,33 @@ model's continuation identity fixtures change.
   check-extension-isolation, check-extension-api, check-docs,
   check-rust-abi, check-dependencies: pass. `rustfmt --check` on
   serve/text.rs: pass.
-- clang-format: not installed; check-format.py not run.
+- clang-format: not installed on the host; see the nix run below.
+
+## CPU build in the nix dev environment (2026-12-09)
+
+In the pinned nixos/nix container over gufo-fork-nix (4g, cpuset 8-11, nice
+19, paused below 11.7 GiB or under a lease; none happened). The default
+devShell needs 7 unbuilt drvs (torchvision, lpips, accelerate, 2 python
+envs, audio.cpp, its inputDerivation), so the environment was `nix develop
+path:.#packages.x86_64-linux.default` (the package's own inputs, all
+substituted) plus python3, OpenSSL and XRT from the store, and Cargo on the
+vendored crates (offline). Configured as cpu-test (RelWithDebInfo,
+BUILD_TESTING=ON, HIP off), built -j1 with GCC 16.2. Not yet run: the
+remaining check-pr targets, and every HIP target (no HIP compile here).
+
+- `check-format.py` (clang-tools 21.1.8 from the flake's nixpkgs): fixed
+  with --fix (a319bf21), then PASS over 1375 files.
+- ctest, all passed: qwen4_35b_a3b.{fork_defaults, head_trim, mtp_sampling,
+  probe}, qwen38_flash_next.{head_trim, mtp_depth, mtp_sampling,
+  decode_switches, probe, config}, qwen38_flash_next_continuation_identity_test,
+  qwen_draft_vocab_test, cache_retention_test, qwen4exp.{continuation_layout,
+  runner_options}, component_text_cache_test, openai_chat_test,
+  text_generation_scheduler_test, text_model_runner_test,
+  cache_prefix_index_test, sampling_parity_test, and with the CPU `gufo`
+  binary: gufo_help, gufo_version, serve_cli_test, cli_parity_test (the
+  --draft-tokens help fixture).
+- Warnings in port code: one (-Wclass-memaccess in mtp_depth_test), fixed
+  (bd9dac9c); the rest are upstream's.
 
 ## Stock v0.41.0 baseline (for the port's GPU checks)
 
