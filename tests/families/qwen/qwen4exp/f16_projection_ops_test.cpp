@@ -336,6 +336,58 @@ void SwigluCase(std::size_t count) {
 
 }  // namespace
 
+// The trimmed output head's compact copy (head_trim.hpp) through the same
+// route: past eight rows a Q8_0 head of at least 2048 rows takes
+// DenseF16Gemm (DenseF16Route), and a compact copy of chosen rows (padded to
+// 256, zero padding) must score every chosen row as the full head does, bit
+// for bit, at the passes' widths (9..64 rows: wide verification, batched
+// decode). Head widths: Qwen4-35B-A3B's 2048 and Flash-Next's 2560.
+void RowSubsetCase(std::size_t m, std::size_t k, std::uint32_t tokens) {
+  const Weights w = MakeWeights(m, k, 77U + static_cast<std::uint32_t>(k));
+  std::vector<std::size_t> chosen;
+  for (std::size_t r = 0; r < m; r += 3)
+    chosen.push_back(r);
+  const std::size_t padded = (chosen.size() + 255) / 256 * 256;
+  const std::size_t row_bytes = k / 32 * 34;
+  std::vector<std::uint8_t> compact(padded * row_bytes, 0);
+  for (std::size_t i = 0; i < chosen.size(); ++i)
+    std::memcpy(compact.data() + i * row_bytes,
+                w.q8.data() + chosen[i] * row_bytes, row_bytes);
+  Device full(w.q8.size());
+  Device part(compact.size());
+  full.Upload(w.q8);
+  part.Upload(compact);
+  Device x(std::size_t{tokens} * k * sizeof(__half));
+  x.Upload(Activations(std::size_t{tokens} * k, 78U));
+  Device out_full(std::size_t{tokens} * m * sizeof(float));
+  Device out_part(std::size_t{tokens} * padded * sizeof(float));
+  if (!q::DenseF16Gemm(q::DenseWeights::kQ8_0, full.get(), x.as<__half>(),
+                       out_full.as<float>(), tokens, m, k, nullptr, 0) ||
+      !q::DenseF16Gemm(q::DenseWeights::kQ8_0, part.get(), x.as<__half>(),
+                       out_part.as<float>(), tokens, padded, k, nullptr, 0))
+    throw std::runtime_error("DenseF16Gemm rejected a head shape");
+  CheckHip(hipDeviceSynchronize(), "row subset");
+  std::vector<float> a(std::size_t{tokens} * m),
+      b(std::size_t{tokens} * padded);
+  CheckHip(hipMemcpy(a.data(), out_full.get(), a.size() * sizeof(float),
+                     hipMemcpyDeviceToHost),
+           "download");
+  CheckHip(hipMemcpy(b.data(), out_part.get(), b.size() * sizeof(float),
+                     hipMemcpyDeviceToHost),
+           "download");
+  for (std::uint32_t t = 0; t < tokens; ++t)
+    for (std::size_t i = 0; i < chosen.size(); ++i)
+      if (std::memcmp(&a[t * m + chosen[i]], &b[t * padded + i],
+                      sizeof(float)) != 0) {
+        std::fprintf(stderr,
+                     "FAIL head rows %zux%zu tokens %u: compact row %zu "
+                     "differs from full row %zu\n",
+                     m, k, tokens, i, chosen[i]);
+        ++failures;
+        return;
+      }
+}
+
 int main() try {
   // DenseF16Gemm's tile plans at Qwen4-35B-A3B's shapes.
   DenseCase(2048, 4096, 1024, 0);          // SSM output, all row tiles
@@ -355,6 +407,11 @@ int main() try {
   PairCase(512, 2048);    // shared-expert gate and up
   PairCase(2048, 2048);
   SwigluCase(512 * 2048 + 1);
+  // The trimmed head's compact copy at the widths past eight rows.
+  for (const std::uint32_t tokens : {9U, 16U, 17U, 33U, 64U}) {
+    RowSubsetCase(8192, 2048, tokens);
+    RowSubsetCase(8192, 2560, tokens);
+  }
   if (failures != 0) {
     std::fprintf(stderr, "%d F16 projection route(s) differ\n", failures);
     return 1;
