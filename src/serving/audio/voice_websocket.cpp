@@ -439,14 +439,21 @@ private:
     }
   }
 
-  static bool HostTruncateReply(void* ctx, std::size_t samples,
+  static bool HostTruncateReply(void* ctx, std::size_t later,
+                                std::size_t samples,
                                 GufoRealtimeVoiceErrorSetFn set_error,
                                 void* error_ctx) noexcept {
     auto* self = static_cast<Session*>(ctx);
     try {
       std::string failure;
-      if (self->conversation_->TruncateReply(samples, &failure)) {
-        self->playing_until_ = Now();  // the client stopped playing
+      if (later == 0) {
+        if (self->conversation_->TruncateReply(samples, &failure)) {
+          self->playing_until_ = Now();  // the client stopped playing
+          return true;
+        }
+        // A later reply may be playing: its playback is unchanged.
+      } else if (self->conversation_->TruncateEarlierReply(later, samples,
+                                                           &failure)) {
         return true;
       }
       SetError(set_error, error_ctx, failure);

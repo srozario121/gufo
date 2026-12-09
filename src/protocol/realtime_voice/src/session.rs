@@ -126,7 +126,9 @@ pub trait Host {
     fn append_audio(&mut self, pcm: &[u8], record: bool) -> Result<(), String>;
     fn commit_audio(&mut self) -> Result<bool, String>;
     fn clear_audio(&mut self) -> Result<(), String>;
-    fn truncate_reply(&mut self, samples: usize) -> Result<(), String>;
+    /// Keeps the first `samples` (24 kHz) of a reply's speech in the context.
+    /// `later`: the in-band replies begun after it (0: the latest reply).
+    fn truncate_reply(&mut self, later: usize, samples: usize) -> Result<(), String>;
     fn add_user_text(&mut self, text: &str) -> Result<(), String>;
     fn add_tool_outputs(&mut self, outputs: &[String]) -> Result<(), String>;
     /// Whether `name` names the served model (`audio.input.transcription.model`).
@@ -214,6 +216,8 @@ struct ActiveResponse {
     /// The deletable user message the reply follows; deletable again when
     /// the reply adds no item.
     deletable: Option<(String, String)>,
+    /// The number of the reply among the in-band replies (0: out of band).
+    reply: u64,
 }
 
 struct State {
@@ -222,7 +226,13 @@ struct State {
     responses: usize,
     turn_samples: usize,
     previous_item: String,
-    last_reply_item: String,
+    /// In-band replies begun: each one the host's `respond` ran.
+    replies: u64,
+    /// The assistant messages of in-band replies, with their reply numbers,
+    /// in order: the items `conversation.item.truncate` accepts. A client
+    /// may truncate the reply it was playing after the next turn began (it
+    /// learns how much was heard only once playback stopped).
+    reply_items: Vec<(String, u64)>,
     outputs: Vec<String>,
     active_response: Option<ActiveResponse>,
     transcription: Option<Transcription>,
@@ -258,7 +268,8 @@ impl Session {
                 responses: 0,
                 turn_samples: 0,
                 previous_item: String::new(),
-                last_reply_item: String::new(),
+                replies: 0,
+                reply_items: Vec::new(),
                 outputs: Vec::new(),
                 active_response: None,
                 transcription: None,
@@ -651,7 +662,7 @@ impl Session {
             }
             if !active.settings.out_of_band {
                 state.previous_item = active.item.clone();
-                state.last_reply_item = active.item.clone();
+                state.reply_items.push((active.item.clone(), active.reply));
             }
             output.push(message_val);
         }
@@ -945,11 +956,18 @@ impl Session {
                     "event",
                 )?;
                 let item_id = member_str(obj, "item_id");
-                if item_id.is_empty() || item_id != state.last_reply_item {
+                let Some(reply) = state
+                    .reply_items
+                    .iter()
+                    .find(|(id, _)| !item_id.is_empty() && id == item_id)
+                    .map(|(_, reply)| *reply)
+                else {
                     return Err(DispatchError::Protocol(
-                        "only the latest assistant message can be truncated".to_string(),
+                        "only an assistant message of a reply can be truncated".to_string(),
                     ));
-                }
+                };
+                // The replies begun since it: 0 for the latest.
+                let later = usize::try_from(state.replies - reply).unwrap_or(usize::MAX);
                 let Some(end) = obj.get("audio_end_ms").and_then(as_f64) else {
                     return Err(DispatchError::Protocol(
                         "audio_end_ms must be a number".to_string(),
@@ -967,14 +985,14 @@ impl Session {
                         "audio_end_ms is out of range".to_string(),
                     ));
                 }
-                host.truncate_reply(samples as usize).map_err(DispatchError::Protocol)?;
+                host.truncate_reply(later, samples as usize).map_err(DispatchError::Protocol)?;
                 let mut event = Object::new();
                 push_member(
                     &mut event,
                     "type",
                     Value::String("conversation.item.truncated".to_string()),
                 );
-                push_member(&mut event, "item_id", Value::String(state.last_reply_item.clone()));
+                push_member(&mut event, "item_id", Value::String(item_id.to_string()));
                 push_member(&mut event, "content_index", num_i64(0));
                 push_member(&mut event, "audio_end_ms", num_i64(end as i64));
                 if !host.send_event(&self.shared.format_event(event)) {
@@ -1429,11 +1447,11 @@ impl Session {
         state.responses += 1;
         let response_id = format!("resp_{}_{}", self.shared.id, state.responses);
         // An out-of-band reply leaves the conversation as it was.
-        let deletable = if settings.out_of_band {
-            None
+        let (deletable, reply) = if settings.out_of_band {
+            (None, 0)
         } else {
-            state.last_reply_item.clear();
-            state.deletable.take()
+            state.replies += 1;
+            (state.deletable.take(), state.replies)
         };
         let mut response = Object::new();
         push_member(&mut response, "id", Value::String(response_id.clone()));
@@ -1466,6 +1484,7 @@ impl Session {
             reasoning: String::new(),
             scratch: String::new(),
             deletable,
+            reply,
         });
     }
 }
@@ -2040,6 +2059,7 @@ mod tests {
         committed_calls: usize,
         cleared_calls: usize,
         truncated_samples: Option<usize>,
+        truncated_later: Option<usize>,
         user_texts: Vec<String>,
         tool_outputs: Vec<Vec<String>>,
         transcripts: Vec<Transcription>,
@@ -2086,7 +2106,8 @@ mod tests {
             Ok(())
         }
 
-        fn truncate_reply(&mut self, samples: usize) -> Result<(), String> {
+        fn truncate_reply(&mut self, later: usize, samples: usize) -> Result<(), String> {
+            self.truncated_later = Some(later);
             self.truncated_samples = Some(samples);
             Ok(())
         }
@@ -2804,6 +2825,7 @@ mod tests {
             Ok(false)
         );
         assert_eq!(host.truncated_samples, Some(961));
+        assert_eq!(host.truncated_later, Some(0));
         assert_eq!(event_type(&host.events[0]), "conversation.item.truncated");
         assert!(host.events[0].contains(r#""audio_end_ms":40"#));
 
@@ -2818,6 +2840,132 @@ mod tests {
             Ok(false)
         );
         assert_eq!(event_type(&host.events[0]), "error");
+    }
+
+    // One reply through the session: its assistant item, after `events`.
+    fn run_reply(session: &Session, host: &mut FakeHost, status: &str) -> String {
+        let from = host.events.len();
+        let mut send = |s: &str| {
+            host.events.push(s.to_string());
+            true
+        };
+        assert!(session.response_start(&mut send).is_ok());
+        assert!(session.response_text("Once upon a time.", &mut send).is_ok());
+        assert!(session.response_audio(&[0u8; 960], &mut send).is_ok());
+        let outcome = ResponseOutcome {
+            ok: true,
+            cancelled: status == "cancelled",
+            incomplete: false,
+            input_tokens: 4,
+            output_tokens: 4,
+            calls: Vec::new(),
+            failure: String::new(),
+        };
+        assert!(session.response_finish(&outcome, &mut send).is_ok());
+        let added = host.events[from..]
+            .iter()
+            .find(|e| event_type(e) == "response.output_item.added")
+            .expect("the reply added an item");
+        assert!(host.events.last().unwrap().contains(&format!(r#""status":"{status}""#)));
+        parse_value(added.as_bytes(), Limits::NONE)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("item")
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("id")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    // The live barge-in of 205.8 (w2058vw): server VAD cancels the playing
+    // reply, the user's turn commits and its reply starts, and only then
+    // does the client, once its playback stopped, truncate the interrupted
+    // reply. That reply is no longer the latest, but its item stays
+    // truncatable, and the host learns which reply it was.
+    #[test]
+    fn truncate_after_the_next_turn_began() {
+        let session = Session::new("r5".to_string(), "voice".to_string());
+        let mut host = FakeHost::default();
+        assert_eq!(
+            session.handle_client_event(
+                br#"{"type":"session.update","session":{"audio":{"input":{"turn_detection":{"type":"server_vad","silence_duration_ms":200,"idle_timeout_ms":null}}}}}"#,
+                false,
+                &mut host
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            session.handle_client_event(
+                br#"{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"Tell a story."}]}}"#,
+                false,
+                &mut host
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            session.handle_client_event(br#"{"type":"response.create"}"#, false, &mut host),
+            Ok(true)
+        );
+        // The user speaks over the reply: it ends cancelled.
+        let (user_item, _) = session.vad_speech_started(500);
+        let interrupted = run_reply(&session, &mut host, "cancelled");
+        let pcm = vec![0u8; 4800];
+        assert!(session.handle_vad_audio(&pcm, false, &mut host).is_ok());
+        let _ = session.vad_speech_stopped(&user_item, 1100);
+        assert_eq!(session.handle_vad_commit(&user_item, true, false, &mut host), Ok(true));
+        let answer = run_reply(&session, &mut host, "completed");
+        assert_ne!(interrupted, answer);
+        // An out-of-band reply is not counted.
+        assert_eq!(
+            session.handle_client_event(
+                br#"{"type":"response.create","response":{"conversation":"none"}}"#,
+                false,
+                &mut host
+            ),
+            Ok(true)
+        );
+        let _ = run_reply(&session, &mut host, "completed");
+
+        let truncate = |item: &str, end_ms: u32| {
+            format!(
+                r#"{{"type":"conversation.item.truncate","item_id":"{item}","content_index":0,"audio_end_ms":{end_ms}}}"#
+            )
+        };
+        host.events.clear();
+        assert_eq!(
+            session.handle_client_event(truncate(&interrupted, 3200).as_bytes(), false, &mut host),
+            Ok(false)
+        );
+        assert_eq!(event_types(&host), vec!["conversation.item.truncated"]);
+        assert!(host.events[0].contains(&format!(r#""item_id":"{interrupted}""#)));
+        assert!(host.events[0].contains(r#""audio_end_ms":3200"#));
+        assert_eq!(host.truncated_later, Some(1));
+        assert_eq!(host.truncated_samples, Some(76800));
+
+        // Negative controls: the latest reply is reply 0; a user item and an
+        // unknown item are refused, and the host is not called.
+        host.events.clear();
+        assert_eq!(
+            session.handle_client_event(truncate(&answer, 100).as_bytes(), false, &mut host),
+            Ok(false)
+        );
+        assert!(host.events[0].contains(&format!(r#""item_id":"{answer}""#)));
+        assert_eq!(host.truncated_later, Some(0));
+        for item in [user_item.as_str(), "wrong"] {
+            host.events.clear();
+            host.truncated_later = None;
+            assert_eq!(
+                session.handle_client_event(truncate(item, 100).as_bytes(), false, &mut host),
+                Ok(false)
+            );
+            assert_eq!(event_types(&host), vec!["error"]);
+            assert_eq!(host.truncated_later, None);
+        }
     }
 
     #[test]

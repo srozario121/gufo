@@ -93,7 +93,9 @@ typedef struct GufoRealtimeVoiceHost {
                        GufoRealtimeVoiceErrorSetFn set_error, void* error_ctx);
   bool (*clear_audio)(void* context, GufoRealtimeVoiceErrorSetFn set_error,
                       void* error_ctx);
-  bool (*truncate_reply)(void* context, size_t samples,
+  /* Keeps the first `samples` (24 kHz) of a reply's speech in the context;
+   * `later`: the in-band replies begun after it (0: the latest reply). */
+  bool (*truncate_reply)(void* context, size_t later, size_t samples,
                          GufoRealtimeVoiceErrorSetFn set_error,
                          void* error_ctx);
   bool (*add_user_text)(void* context, const uint8_t* text, size_t len,

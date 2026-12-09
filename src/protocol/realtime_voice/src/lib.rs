@@ -143,6 +143,7 @@ pub struct GufoRealtimeVoiceHost {
     pub truncate_reply: Option<
         unsafe extern "C" fn(
             context: *mut c_void,
+            later: usize,
             samples: usize,
             set_error: GufoRealtimeVoiceErrorSetFn,
             error_ctx: *mut c_void,
@@ -348,12 +349,12 @@ impl Host for CHost {
     }
 
     #[allow(unsafe_code)]
-    fn truncate_reply(&mut self, samples: usize) -> Result<(), String> {
+    fn truncate_reply(&mut self, later: usize, samples: usize) -> Result<(), String> {
         let cb = self.raw.truncate_reply.expect("validated truncate_reply");
         let mut err = String::new();
         // SAFETY: caller guarantees `truncate_reply` and `context` are valid.
         let ok = unsafe {
-            cb(self.raw.context, samples, set_error_string, (&raw mut err).cast::<c_void>())
+            cb(self.raw.context, later, samples, set_error_string, (&raw mut err).cast::<c_void>())
         };
         if ok { Ok(()) } else { Err(err) }
     }

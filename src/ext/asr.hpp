@@ -138,6 +138,19 @@ public:
   /// Keeps only the first samples (24 kHz) of the last reply's speech in the
   /// context, as far as the user heard it; the turn stays closed.
   virtual bool TruncateReply(std::size_t samples, std::string* error) = 0;
+  /// TruncateReply for an earlier reply: later in-band replies (Respond
+  /// without out_of_band) began after it. A client may truncate the reply it
+  /// was playing only after the user's next turn has been answered.
+  /// Conversations that keep only their last reply keep the default, which
+  /// fails.
+  virtual bool TruncateEarlierReply(std::size_t later, std::size_t samples,
+                                    std::string* error) {
+    (void)later;
+    (void)samples;
+    if (error != nullptr)
+      *error = "this conversation can truncate only its latest reply";
+    return false;
+  }
   /// Names a client may select as Settings::voice. Empty: replies speak only
   /// the conversation's own voice, which has no name.
   virtual std::vector<std::string> voices() const { return {}; }

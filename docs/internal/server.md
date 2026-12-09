@@ -668,7 +668,10 @@ turns (`input_audio_buffer.speech_started`/`speech_stopped`, then the
 commit). Without `intent`, models that hear and speak hold an OpenAI Realtime
 conversation on the same path: audio and text input, streamed text and 24 kHz
 speech replies, function tools, `response.cancel`, interruption by user
-speech and `conversation.item.truncate`. With
+speech and `conversation.item.truncate` of a reply's assistant message: the
+latest reply's, or an earlier one's (a client that truncates once its
+playback stopped may do so after the next turn's reply began) when the
+conversation implements `TruncateEarlierReply`, as the voice chain does. With
 `audio.input.transcription` (whose `model`, when present, is the served model
 ID or one of its aliases), the served model transcribes each committed audio
 buffer before any reply, sending

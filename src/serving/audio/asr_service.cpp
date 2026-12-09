@@ -79,6 +79,10 @@ public:
   bool TruncateReply(std::size_t samples, std::string* error) override {
     return inner_->TruncateReply(samples, error);
   }
+  bool TruncateEarlierReply(std::size_t later, std::size_t samples,
+                            std::string* error) override {
+    return inner_->TruncateEarlierReply(later, samples, error);
+  }
   std::vector<std::string> voices() const override { return inner_->voices(); }
   bool supports_response_options() const override {
     return inner_->supports_response_options();

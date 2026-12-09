@@ -167,26 +167,34 @@ public:
 
   bool Respond(const Settings& settings, const Callbacks& callbacks,
                Reply* reply, std::string* error) override {
-    if (!ValidTools(settings.tools, error))
-      return false;
-    *reply = {};
     // An out-of-band reply leaves the context as it was: the last reply's
     // calls, sentences and truncation stay with it.
     const bool in_band = !settings.out_of_band;
+    // Every in-band reply has a number, even one that fails: the realtime
+    // session counts them the same way to name the reply it truncates.
+    const std::uint64_t previous = replies_begun_;
+    if (in_band)
+      ++replies_begun_;
+    if (!ValidTools(settings.tools, error))
+      return false;
+    *reply = {};
     std::vector<ChainMessage> context = history_;
     // Calls the client never answered leave the context: a chat server
     // refuses tool calls without results.
-    if (!pending_calls_.empty() && reply_message_) {
-      auto& message = context[*reply_message_];
+    std::optional<std::size_t> dropped;
+    const SpokenReply* last = FindReply(previous);
+    if (!pending_calls_.empty() && last != nullptr) {
+      auto& message = context[last->message];
       message.tool_calls.clear();
-      if (message.content.empty())
-        context.erase(context.begin() +
-                      static_cast<std::ptrdiff_t>(*reply_message_));
+      if (message.content.empty()) {
+        dropped = last->message;
+        context.erase(context.begin() + static_cast<std::ptrdiff_t>(*dropped));
+      }
     }
     if (in_band) {
       history_ = context;
-      spoken_.clear();
-      reply_message_.reset();
+      if (dropped)
+        Forget(*dropped);
       pending_calls_.clear();
     }
     const auto started = std::chrono::steady_clock::now();
@@ -335,31 +343,43 @@ public:
         message.tool_calls.push_back(std::move(call));
       }
     }
-    if (in_band) {
-      spoken_ = std::move(spoken);
-      if (!message.content.empty() || !message.tool_calls.empty()) {
-        reply_message_ = history_.size();
-        history_.push_back(std::move(message));
-      }
+    if (in_band && (!message.content.empty() || !message.tool_calls.empty())) {
+      replies_.push_back({.number = replies_begun_,
+                          .message = history_.size(),
+                          .spoken = std::move(spoken)});
+      history_.push_back(std::move(message));
     }
     reply->total_ms = Milliseconds(started);
     return true;
   }
 
-  // The user heard every sentence that started before samples: the one cut
-  // off stays whole, since its words cannot be aligned to the audio.
   bool TruncateReply(std::size_t samples, std::string* error) override {
+    return TruncateEarlierReply(0, samples, error);
+  }
+
+  // The user heard every sentence that started before samples: the one cut
+  // off stays whole, since its words cannot be aligned to the audio. The
+  // reply may be an earlier one: a client truncates the reply it was playing
+  // once its playback stopped, which may be after the next turn's reply.
+  bool TruncateEarlierReply(std::size_t later, std::size_t samples,
+                            std::string* error) override {
     (void)error;
-    if (!reply_message_ || spoken_.empty())
+    if (later >= replies_begun_)
       return true;
-    const bool heard_all = samples >= spoken_.back().sample_end;
+    SpokenReply* truncated = FindReply(replies_begun_ - later);
+    if (truncated == nullptr || truncated->spoken.empty())
+      return true;
+    const bool heard_all = samples >= truncated->spoken.back().sample_end;
     if (heard_all)
       return true;
     std::size_t keep = 0;
-    for (const auto& sentence : spoken_)
+    for (const auto& sentence : truncated->spoken)
       if (sentence.sample_begin < samples)
         keep = sentence.text_end;
-    auto& message = history_[*reply_message_];
+    // A reply is cut once: a second truncation keeps the first.
+    truncated->spoken.clear();
+    const std::size_t index = truncated->message;
+    auto& message = history_[index];
     message.content.resize(std::min(keep, message.content.size()));
     const auto first = message.content.find_first_not_of(" \t\r\n");
     message.content =
@@ -368,15 +388,39 @@ public:
             : message.content.substr(
                   0, message.content.find_last_not_of(" \t\r\n") + 1);
     if (message.content.empty() && message.tool_calls.empty()) {
-      history_.erase(history_.begin() +
-                     static_cast<std::ptrdiff_t>(*reply_message_));
-      reply_message_.reset();
+      history_.erase(history_.begin() + static_cast<std::ptrdiff_t>(index));
+      Forget(index);
     }
-    spoken_.clear();
     return true;
   }
 
 private:
+  // An in-band reply whose message is in history_: its number (the count of
+  // in-band replies when it began), its message's index and its spoken
+  // sentences (cleared once truncated).
+  struct SpokenReply {
+    std::uint64_t number{};
+    std::size_t message{};
+    std::vector<Spoken> spoken;
+  };
+
+  SpokenReply* FindReply(std::uint64_t number) {
+    const auto found =
+        std::ranges::find(replies_, number, &SpokenReply::number);
+    return found == replies_.end() ? nullptr : &*found;
+  }
+
+  // history_[index] was erased: its reply goes, and the replies' messages
+  // after it move up.
+  void Forget(std::size_t index) {
+    std::erase_if(replies_, [index](const SpokenReply& reply) {
+      return reply.message == index;
+    });
+    for (auto& reply : replies_)
+      if (reply.message > index)
+        --reply.message;
+  }
+
   static bool ValidTools(const std::vector<std::string>& tools,
                          std::string* error) {
     for (const auto& tool : tools) {
@@ -397,10 +441,10 @@ private:
   std::vector<float> audio_;
   bool open_{false};
   std::vector<ChainMessage> history_;
-  // The last in-band reply: its message in history_, its spoken sentences
-  // and the IDs of its calls awaiting outputs.
-  std::optional<std::size_t> reply_message_;
-  std::vector<Spoken> spoken_;
+  // In-band replies begun, and those still in history_, oldest first.
+  std::uint64_t replies_begun_{0};
+  std::vector<SpokenReply> replies_;
+  // The IDs of the last in-band reply's calls awaiting outputs.
   std::vector<std::string> pending_calls_;
   std::size_t calls_{0};
 };

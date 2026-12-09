@@ -1,8 +1,10 @@
 // The voice chain with fake models: transcription, the chat stream (through
 // the real SSE parser and chunk decoder), speech by sentence, tool turns,
-// cancellation, truncation and the response options; the HTTP chat client
-// against canned chat servers on loopback; and one spoken tool-call round
-// trip through /v1/realtime with the real HTTP client and ASR service.
+// cancellation, truncation (of the latest and of an earlier reply) and the
+// response options; the HTTP chat client against canned chat servers on
+// loopback; and, through /v1/realtime with the real HTTP client and ASR
+// service, one spoken tool-call round trip and the live barge-in sequence
+// whose truncation arrives after the next turn's reply.
 //
 // Each case also checks a contrast that a broken chain would pass (marked
 // "Negative control"); tools/ci has no mutation runner, so the cases were
@@ -430,6 +432,58 @@ void TruncateKeepsHeardSentences() {
   CHECK(HeardAfter(0) == "<none>");
   // Negative control: everything heard keeps everything.
   CHECK(HeardAfter(3600) == kThree);
+}
+
+// A client truncates the reply it was playing once its playback stopped,
+// which may be after the user's next turn was answered (205.8, w2058vw): the
+// interrupted reply is truncated, not the latest one.
+void TruncateEarlierReply() {
+  const auto run = [](std::size_t later, std::size_t samples) {
+    Harness h = Spoke();  // reply 1: kThree
+    std::string error;
+    CHECK(h.conversation->AddUserText("more", &error));
+    VoiceConversation::Reply reply;
+    CHECK(h.Respond(&reply, &error));  // reply 2: "Next."
+    CHECK(h.conversation->TruncateEarlierReply(later, samples, &error));
+    h.chat->replies = {Content("Ok.") + Finish()};
+    CHECK(h.conversation->AddUserText("again", &error));
+    CHECK(h.Respond(&reply, &error));
+    std::vector<std::string> sent;
+    for (const auto& message : h.chat->requests.back().messages)
+      sent.push_back(message.role + ":" + message.content);
+    return sent;
+  };
+  using Sent = std::vector<std::string>;
+  // Reply 1, inside its second sentence.
+  CHECK(
+      (run(1, 1500) == Sent{"user:go", "assistant:First one. Second one here.",
+                            "user:more", "assistant:Next.", "user:again"}));
+  // Reply 1, nothing heard: it leaves the context, reply 2 stays.
+  CHECK((run(1, 0) ==
+         Sent{"user:go", "user:more", "assistant:Next.", "user:again"}));
+  // Negative control: later 0 is reply 2, and reply 1 stays whole.
+  CHECK((run(0, 0) == Sent{"user:go", "assistant:" + std::string(kThree),
+                           "user:more", "user:again"}));
+  // Replies the conversation never had change nothing.
+  CHECK((run(2, 0) == Sent{"user:go", "assistant:" + std::string(kThree),
+                           "user:more", "assistant:Next.", "user:again"}));
+
+  // Both replies emptied, the earlier first: the later one's message moved up
+  // and is still found.
+  Harness h = Spoke();
+  std::string error;
+  CHECK(h.conversation->AddUserText("more", &error));
+  VoiceConversation::Reply reply;
+  CHECK(h.Respond(&reply, &error));
+  CHECK(h.conversation->TruncateEarlierReply(1, 0, &error));
+  CHECK(h.conversation->TruncateReply(0, &error));
+  h.chat->replies = {Content("Ok.") + Finish()};
+  CHECK(h.conversation->AddUserText("again", &error));
+  CHECK(h.Respond(&reply, &error));
+  const auto& messages = h.chat->requests.back().messages;
+  CHECK(messages.size() == 3);
+  for (const auto& message : messages)
+    CHECK(message.role == "user");
 }
 
 void ChatErrorFailsRespond() {
@@ -1078,6 +1132,133 @@ void RealtimeSpokenToolRoundTrip() {
         answered[3].member_str("content") == R"({"sky":"sunny"})");
 }
 
+// The live barge-in sequence of 205.8 (w2058vw) through /v1/realtime: a
+// spoken reply is interrupted (cancelled) after two sentences, the user's
+// audio turn commits and is answered, and only then does the client
+// truncate the interrupted reply's item. The server must truncate that
+// item, not refuse it as no longer the latest.
+void RealtimeTruncateAfterNextTurn() {
+  const std::string head =
+      "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+      "Transfer-Encoding: chunked\r\n\r\n";
+  CannedServer chat(std::vector<std::vector<std::string>>{
+      // Two sentences, then a silent server: the client cancels meanwhile.
+      {head, HexChunk(Content("First one. Second one here. ")), "@sleep 1500",
+       HexChunk(Content("Third one.") + Finish()), "0\r\n\r\n"},
+      {head, HexChunk(Content("Fine.") + Finish()), "0\r\n\r\n"},
+      {head, HexChunk(Content("Ok.") + Finish()), "0\r\n\r\n"}});
+
+  auto synth = std::make_shared<FakeSynth>();
+  auto holder = std::make_shared<AsrService*>(nullptr);
+  auto asr = std::make_shared<AsrService>(AsrServiceOptions{
+      .validate_model = false,
+      .model_id = "voice",
+      .runner =
+          [](const gufo::ext::TranscriptionRequest&, const auto&,
+             gufo::ext::TranscriptionResult* out, std::string*) {
+            out->text = "stop there";
+            out->chunks = 1;
+            return true;
+          },
+      .voice =
+          [holder, synth, url = chat.url()](std::uint32_t rate,
+                                            std::string* error) {
+            return CreateChainConversation(
+                {.chat = CreateHttpChainChatClient(url, "main-model"),
+                 .transcriber = CreateAsrChainTranscriber(*holder),
+                 .synthesizer = synth},
+                rate, error);
+          }});
+  *holder = asr.get();
+  HttpServer server("127.0.0.1", 0, nullptr, nullptr, nullptr, asr, {});
+  std::string error;
+  CHECK(server.start(&error));
+  std::jthread worker([&] { server.run(); });
+
+  std::vector<json::Value> log;
+  std::string interrupted, answer;
+  json::Value truncated;
+  {
+    RealtimeClient client(server.port());
+    CHECK(client.ok());
+    json::Value event;
+    CHECK(client.WaitFor("session.created", &event, &log));
+    CHECK(client.Text(
+        R"({"type":"conversation.item.create","item":{"type":"message",)"
+        R"("role":"user","content":[{"type":"input_text",)"
+        R"("text":"Tell a story."}]}})"));
+    CHECK(client.Text(R"({"type":"response.create"})"));
+    CHECK(client.WaitFor("response.output_item.added", &event, &log));
+    interrupted = event.find("item")->member_str("id");
+    // Both sentences played (two audio deltas each): the user barges in.
+    for (int i = 0; i < 4; ++i)
+      CHECK(client.WaitFor("response.output_audio.delta", &event, &log));
+    CHECK(client.Text(R"({"type":"response.cancel"})"));
+    CHECK(client.WaitFor("response.done", &event, &log));
+    CHECK(event.find("response")->member_str("status") == "cancelled");
+
+    // The user's turn commits and its reply runs to the end.
+    std::string pcm(24000 * 2, '\0');
+    for (std::size_t i = 0; i < pcm.size(); i += 2)
+      pcm[i + 1] = static_cast<char>(i % 200 < 100 ? 0x20 : 0xE0);
+    auto append = json::Value::object();
+    append["type"] = "input_audio_buffer.append";
+    append["audio"] = EncodeAudioBase64(pcm);
+    CHECK(client.Text(append.dump()));
+    CHECK(client.Text(R"({"type":"input_audio_buffer.commit"})"));
+    CHECK(client.WaitFor("input_audio_buffer.committed", &event, &log));
+    CHECK(client.Text(R"({"type":"response.create"})"));
+    CHECK(client.WaitFor("response.output_item.added", &event, &log));
+    answer = event.find("item")->member_str("id");
+    CHECK(client.WaitFor("response.done", &event, &log));
+    CHECK(event.find("response")->member_str("status") == "completed");
+
+    // Only now the client truncates the interrupted reply: 20 ms (480
+    // samples) heard, inside its first sentence.
+    CHECK(client.Text(R"({"type":"conversation.item.truncate","item_id":")" +
+                      interrupted +
+                      R"(","content_index":0,"audio_end_ms":20})"));
+    CHECK(client.Next(&truncated));
+    log.push_back(truncated);
+
+    CHECK(client.Text(
+        R"({"type":"conversation.item.create","item":{"type":"message",)"
+        R"("role":"user","content":[{"type":"input_text",)"
+        R"("text":"Go on."}]}})"));
+    CHECK(client.Text(R"({"type":"response.create"})"));
+    CHECK(client.WaitFor("response.done", &event, &log));
+    CHECK(event.find("response")->member_str("status") == "completed");
+  }
+  server.stop();
+  worker.join();
+
+  CHECK(!interrupted.empty() && !answer.empty() && interrupted != answer);
+  if (truncated.member_str("type") != "conversation.item.truncated")
+    std::fprintf(stderr, "voice_chain_test: truncate answered %s\n",
+                 truncated.dump().c_str());
+  CHECK(truncated.member_str("type") == "conversation.item.truncated");
+  CHECK(truncated.member_str("item_id") == interrupted);
+  CHECK(Count(log, "error") == 0);
+  // The third request holds the interrupted reply as heard, the answer whole.
+  const auto& requests = chat.Requests();
+  CHECK(requests.size() == 3);
+  const auto third = chat.Body(2);
+  const auto& sent = third.find("messages")->items();
+  CHECK(sent.size() == 5);
+  CHECK(sent[0].member_str("content") == "Tell a story.");
+  CHECK(sent[1].member_str("role") == "assistant" &&
+        sent[1].member_str("content") == "First one.");
+  CHECK(sent[2].member_str("content") == "stop there");
+  CHECK(sent[3].member_str("role") == "assistant" &&
+        sent[3].member_str("content") == "Fine.");
+  CHECK(sent[4].member_str("content") == "Go on.");
+  // Negative control: the second request, before the truncation, held the
+  // interrupted reply's two spoken sentences.
+  const auto second = chat.Body(1);
+  CHECK(second.find("messages")->items()[1].member_str("content") ==
+        "First one. Second one here.");
+}
+
 }  // namespace
 
 int main() {
@@ -1086,6 +1267,7 @@ int main() {
   ToolCallThenAnswer();
   CancelMidReply();
   TruncateKeepsHeardSentences();
+  TruncateEarlierReply();
   ChatErrorFailsRespond();
   EmptyCommit();
   ResponseOptions();
@@ -1095,6 +1277,7 @@ int main() {
   HttpClientErrors();
   HttpClientCancelsWhileSilent();
   RealtimeSpokenToolRoundTrip();
+  RealtimeTruncateAfterNextTurn();
   std::puts("voice_chain_test: ok");
   return 0;
 }
