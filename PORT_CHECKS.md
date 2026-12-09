@@ -153,6 +153,23 @@ the gpu-test tree built offline (stage a) for the op and session tests.
     ROCr creates its code-object temp files under $TMPDIR (getenv TMPDIR,
     /tmp fallback, mkstemp `_XXXXXX`), so HIP init fails. To be confirmed
     by the next window's probe.
+- w041gpu-r3 (10:29Z, run-20261209T102849Z) confirmed the TMPDIR cause.
+  It probed `qwen4exp.head_trim_ops` three ways:
+  - T0, the r2 nix container unchanged: failed (TMPDIR=/tmp/nix-shell.r3vIrV).
+  - T1, the same container with TMPDIR/TMP/TEMP/TEMPDIR=/tmp: passed.
+  - T2, the port image as uid 1000 with the gufo wrapper's patched ROCr:
+    passed.
+- Then, in the nix container with TMPDIR=/tmp:
+  - P1: all 21 `qwen4exp` GPU tests passed in 6.4 min (`-L gpu -LE
+    external-model`). These include head_trim_ops, f16_projection_ops,
+    routed_wmma_ops, wide_verification, wide_verification_wide16_off,
+    lazy_head_after_batch, decode_graph and invalid_expert_routing.
+  - P4: `qwen38_flash_next.decode_switch_session` passed in 517 s (unset,
+    graphs-off, overlap-off and wide16-off, at draft limits 7 and 14).
+  - The serving gufo was restored on 28c4ec6cb5c3.
+- For future windows: the saved dev environment must not carry the
+  exporting session's TMPDIR. The corrected gpu-env.sh sets
+  TMPDIR/TMP/TEMP/TEMPDIR=/tmp.
 
 ## Still to run (nix host or devlab, one gate at a time)
 
