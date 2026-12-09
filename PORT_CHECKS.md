@@ -95,6 +95,13 @@ remaining check-pr targets, and every HIP target (no HIP compile here).
   cache_prefix_index_test, sampling_parity_test, and with the CPU `gufo`
   binary: gufo_help, gufo_version, serve_cli_test, cli_parity_test (the
   --draft-tokens help fixture).
+- check-pr (all 166 tests, ctest -j1): 164 passed, 2 failed for the container, not the port:
+  extension_schema_test (the store's python3 has no jsonschema; the devShell's python tools do) and
+  video_jobs_reference_test (its read-only storage scenario runs as root in the container, so the C++
+  path can still write; no video file is touched by the port).
+- gpu-test (HIP on, gfx1151) built -j1 in 653 s, cgroup peak 2.49 GB, in STOCK v0.41.0's dev environment
+  (nix develop of the stock clone: the port flake's own dev environment rebuilds the NPU designs locally
+  on each new source). GPU tests not run (no GPU here): GPU window 1 (w041gpu) runs them.
 - Warnings in port code: one (-Wclass-memaccess in mtp_depth_test), fixed
   (bd9dac9c); the rest are upstream's.
 
