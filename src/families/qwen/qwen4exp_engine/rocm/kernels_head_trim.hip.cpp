@@ -1,5 +1,4 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/head_trim_kernels.hpp"
-
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
 
@@ -706,6 +705,5 @@ void HeadRecordChain(const std::int32_t* flags, const std::int32_t* rowinfo,
   hipLaunchKernelGGL(HeadRecordChainKernel, dim3(1), dim3(1), 0, stream, flags,
                      rowinfo, first, rows, keep, counters);
 }
-
 
 }  // namespace gufo::models::qwen4exp::rocm

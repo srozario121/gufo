@@ -10,8 +10,8 @@
 
 #include "src/families/qwen/hip_common/rope.hpp"
 #include "src/families/qwen/qwen4exp_engine/head_trim.hpp"
-#include "src/families/qwen/qwen4exp_engine/rollback_rows.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/head_trim_kernels.hpp"
+#include "src/families/qwen/qwen4exp_engine/rollback_rows.hpp"
 #include "src/families/qwen/qwen4exp_kernels/hc_mix.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"

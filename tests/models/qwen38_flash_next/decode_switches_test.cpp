@@ -1,6 +1,7 @@
 // GUFO_DISABLE_DECODE_GRAPHS / GUFO_DISABLE_DECODE_OVERLAP /
-// GUFO_DISABLE_WIDE16 (decode_switches.hpp): unset, empty and "0" are off, "1" is on, any other
-// value is refused by name, and the startup line states what took effect.
+// GUFO_DISABLE_WIDE16 (decode_switches.hpp): unset, empty and "0" are off, "1"
+// is on, any other value is refused by name, and the startup line states what
+// took effect.
 #include "src/families/qwen/qwen4exp_engine/decode_switches.hpp"
 
 #include <cstdlib>

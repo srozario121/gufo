@@ -2057,9 +2057,8 @@ bool Executor::DefaultMtpHead(const DeviceMixer& head, const float* res,
                                                : model_->output().rows;
   const float* logits = trim != nullptr ? head_compact_ : s_.logits;
   if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg) ||
-      !(draft != nullptr
-            ? DraftLogits(*draft, s_.mixed, s_.logits, token && !candidates,
-                          error_msg)
+      !(draft != nullptr ? DraftLogits(*draft, s_.mixed, s_.logits,
+                                       token && !candidates, error_msg)
         : trim != nullptr
             ? TrimHeadProject(s_.mixed, 1, false, error_msg)
             : HeadProject(s_.mixed, s_.logits, 1, false, false, error_msg))) {

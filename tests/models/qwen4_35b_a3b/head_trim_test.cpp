@@ -54,8 +54,7 @@ const HeadFormat kQ8_0{"Q8_0", 32, 34, 0, gufo::quant::DequantizeQ8_0};
 
 // A SYNTHETIC head, test data only: random codes and scales, and a small
 // finite f16 block scale.
-std::vector<std::uint8_t> SyntheticHead(const HeadFormat& f,
-                                        std::uint32_t rows,
+std::vector<std::uint8_t> SyntheticHead(const HeadFormat& f, std::uint32_t rows,
                                         std::uint32_t seed) {
   std::mt19937 rng(seed);
   std::uniform_int_distribution<int> byte(0, 255);
@@ -134,9 +133,9 @@ void CheckControlTokensAlwaysScored() {
   scored[static_cast<std::size_t>(plan.inverse[kToolCall])] = 9.0F;
   std::vector<float> full(kQwen4Vocab);
   q4::HeadTrimExpand(scored, plan.inverse, full);
-  Require(std::max_element(full.begin(), full.end()) - full.begin() ==
-              kToolCall,
-          "<tool_call> stays the argmax");
+  Require(
+      std::max_element(full.begin(), full.end()) - full.begin() == kToolCall,
+      "<tool_call> stays the argmax");
 }
 
 // The runs cover the set exactly, and the gathered compact head projects to
@@ -157,8 +156,8 @@ void CheckCompactRowsBitIdentical(const HeadFormat& f) {
   std::size_t covered = 0;
   for (const auto& run : runs) {
     for (std::uint32_t k = 0; k < run.count; ++k)
-      Require(plan.ids[run.compact_row + k] == run.first_id +
-                                                   static_cast<std::int32_t>(k),
+      Require(plan.ids[run.compact_row + k] ==
+                  run.first_id + static_cast<std::int32_t>(k),
               "a run maps consecutive ids to consecutive compact rows");
     covered += run.count;
   }
@@ -181,9 +180,9 @@ void CheckCompactRowsBitIdentical(const HeadFormat& f) {
     v = normal(rng);
   const auto full = Project(f, head.data(), kRows, x);
   const auto scored = Project(f, compact.data(), plan.padded_rows, x);
-  Require(std::any_of(full.begin(), full.end(),
-                      [](float v) { return v != 0.0F; }),
-          "the synthetic head projects to non-zero logits");
+  Require(
+      std::any_of(full.begin(), full.end(), [](float v) { return v != 0.0F; }),
+      "the synthetic head projects to non-zero logits");
   std::vector<float> expanded(kRows);
   q4::HeadTrimExpand(scored, plan.inverse, expanded);
   for (std::uint32_t id = 0; id < kRows; ++id) {
@@ -217,14 +216,13 @@ void CheckThreshold() {
   Require(!q4::HeadTrimNeedsFallback(0.25F, 0.25F),
           "at the threshold: no fallback");
   Require(!q4::HeadTrimNeedsFallback(0.01F, 0.0F), "threshold 0: never");
-  Require(q4::HeadTrimNeedsFallback(q4::HeadTrimTopProbability(
-                                        std::vector<float>{NAN, 1.0F}),
-                                    0.25F),
-          "a NaN row falls back");
   Require(q4::HeadTrimNeedsFallback(
-              q4::HeadTrimTopProbability(std::vector<float>{-kInf, -kInf}),
-              0.25F),
-          "a row with no finite logit falls back");
+              q4::HeadTrimTopProbability(std::vector<float>{NAN, 1.0F}), 0.25F),
+          "a NaN row falls back");
+  Require(
+      q4::HeadTrimNeedsFallback(
+          q4::HeadTrimTopProbability(std::vector<float>{-kInf, -kInf}), 0.25F),
+      "a row with no finite logit falls back");
   Require(q4::HeadTrimNeedsFallback(1.0F - 1e-7F, 1.0F),
           "threshold 1.0 flags every row short of certainty");
 }

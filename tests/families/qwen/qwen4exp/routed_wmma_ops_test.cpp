@@ -826,11 +826,11 @@ void CheckVectorGrouping(bool down = false) {
         throw std::runtime_error("paired reference projection failed");
       const auto reference_b = check_output(paired_scalar, tokens);
       const auto widths =
-          down ? std::vector{2,   3,   4,   7,   8,   10,  20,  21,  30,
-                             40,  79,  80,  90,  100, 110, 120, 130, 140,
-                             150, 160, 319, 640}
-               : std::vector{2,  3,  4,  7,  8,  9,  10, 11, 12,
-                             13, 14, 15, 16, 31, 32, 33, 64};
+          down
+              ? std::vector{2,  3,  4,   7,   8,   10,  20,  21,  30,  40,  79,
+                            80, 90, 100, 110, 120, 130, 140, 150, 160, 319, 640}
+              : std::vector{2,  3,  4,  7,  8,  9,  10, 11, 12,
+                            13, 14, 15, 16, 31, 32, 33, 64};
       for (int n : widths) {
         CheckHip(hipMemcpy(batch, dirty.data(), dirty.size() * sizeof(float),
                            hipMemcpyHostToDevice),
@@ -875,8 +875,8 @@ void CheckVectorGrouping(bool down = false) {
         const auto gated_reference = Download(scalar, dirty.size());
         const auto gated_widths =
             !down && formats[f] == q::WeightType::kQ4_K
-                ? std::vector{1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
-                              12, 13, 14, 15, 16, 31, 32, 33, 64}
+                ? std::vector{1,  2,  3,  4,  5,  6,  7,  8,  9,  10,
+                              11, 12, 13, 14, 15, 16, 31, 32, 33, 64}
                 : std::vector{1, 2, 3, 4, 5, 6, 7, 8};
         for (int n : gated_widths) {
           CheckHip(hipMemcpy(batch, dirty.data(), dirty.size() * sizeof(float),
@@ -987,8 +987,8 @@ void CheckGatedDecodeShape(bool shared_experts = false) {
     std::vector<std::int32_t> ids(tokens * used);
     for (int t = 0; t < tokens; ++t)
       for (int j = 0; j < used; ++j)
-        ids[t * used + j] = shared_experts ? (j * 3 + 1) % experts
-                                           : (t * 3 + j * 7) % experts;
+        ids[t * used + j] =
+            shared_experts ? (j * 3 + 1) % experts : (t * 3 + j * 7) % experts;
     auto* wa = Upload(a.packed);
     auto* wb = Upload(b.packed);
     auto* dx = Upload(x);
@@ -1014,9 +1014,9 @@ void CheckGatedDecodeShape(bool shared_experts = false) {
       if (n == 1 && !preq)
         continue;
       CheckHip(hipMemset(batch, 0xA5, count * sizeof(float)), "gated poison");
-      if (preq ? qwen4exp_mmq_moe_gated_vec_preq(
-                     static_cast<int>(type), wa, wb, dq, di, batch, rows, cols,
-                     n, experts, used, nullptr)
+      if (preq ? qwen4exp_mmq_moe_gated_vec_preq(static_cast<int>(type), wa, wb,
+                                                 dq, di, batch, rows, cols, n,
+                                                 experts, used, nullptr)
                : qwen4exp_mmq_moe_gated_vec(static_cast<int>(type), wa, wb, dx,
                                             di, batch, rows, cols, n, experts,
                                             used, nullptr))
@@ -1031,9 +1031,9 @@ void CheckGatedDecodeShape(bool shared_experts = false) {
         throw std::runtime_error(
             std::string(
                 "gated decode shape differs from single-token launches: ") +
-            TypeName(type) + " n=" + std::to_string(n) +
-            (preq ? " preq" : "") + (shared_experts ? " shared" : "") +
-            " first index " + std::to_string(i));
+            TypeName(type) + " n=" + std::to_string(n) + (preq ? " preq" : "") +
+            (shared_experts ? " shared" : "") + " first index " +
+            std::to_string(i));
       }
     }
     std::cout << TypeName(type) << " gated 640x2560 top-10"
@@ -1205,8 +1205,8 @@ void CheckQ6KHeadWidths() {
       // Full head, chosen rows, flagged inputs only, into a full-width
       // output.
       auto* full = Upload(std::vector<float>(std::size_t{n} * rows, -1.0F));
-      if (qwen4exp_mmq_q6_K_dense_vec_rows(dw, dq, full, m, n, cols, rows,
-                                           dids, dflags, nullptr))
+      if (qwen4exp_mmq_q6_K_dense_vec_rows(dw, dq, full, m, n, cols, rows, dids,
+                                           dflags, nullptr))
         throw std::runtime_error("flagged Q6_K head launch failed");
       const auto fgot = Download(full, std::size_t{n} * rows);
       for (int j = 0; j < n; ++j)
@@ -1218,10 +1218,9 @@ void CheckQ6KHeadWidths() {
               read ? reference[std::size_t{j} * rows + r] : -1.0F;
           if (std::memcmp(&fgot[std::size_t{j} * rows + r], &expect,
                           sizeof(float)) != 0)
-            throw std::runtime_error("flagged Q6_K row differs: n=" +
-                                     std::to_string(n) + " input " +
-                                     std::to_string(j) + " row " +
-                                     std::to_string(r));
+            throw std::runtime_error(
+                "flagged Q6_K row differs: n=" + std::to_string(n) + " input " +
+                std::to_string(j) + " row " + std::to_string(r));
         }
       (void)hipFree(full);
     }
@@ -1236,11 +1235,12 @@ void CheckQ6KHeadWidths() {
     (void)hipFree(p);
 }
 
-/// The trimmed Q8_0 head (Qwen4's UD-Q8_K_XL, qwen4exp_mmq_q8_0_dense_vec_rows):
-/// over a compact copy of chosen rows, and over the full head re-reading
-/// chosen rows for flagged inputs only, every written logit equals the full
-/// head's GEMV (qwen4exp_mmq_q8_0_dense_vec_preq) at the same 1..8 inputs,
-/// bit for bit; unflagged inputs and unread rows stay untouched.
+/// The trimmed Q8_0 head (Qwen4's UD-Q8_K_XL,
+/// qwen4exp_mmq_q8_0_dense_vec_rows): over a compact copy of chosen rows, and
+/// over the full head re-reading chosen rows for flagged inputs only, every
+/// written logit equals the full head's GEMV (qwen4exp_mmq_q8_0_dense_vec_preq)
+/// at the same 1..8 inputs, bit for bit; unflagged inputs and unread rows stay
+/// untouched.
 void CheckQ8HeadRows() {
   constexpr int rows = 1027, cols = 2048, tokens = 8;
   constexpr std::size_t kBlockBytes = 34;  // block_q8_0
@@ -1316,9 +1316,9 @@ void CheckQ8HeadRows() {
                     static_cast<void*>(full)})
       (void)hipFree(p);
   }
-  for (void* p : {static_cast<void*>(dw), static_cast<void*>(dc),
-                  static_cast<void*>(dx), static_cast<void*>(dids),
-                  static_cast<void*>(dflags), dq})
+  for (void* p :
+       {static_cast<void*>(dw), static_cast<void*>(dc), static_cast<void*>(dx),
+        static_cast<void*>(dids), static_cast<void*>(dflags), dq})
     (void)hipFree(p);
   std::cout << "Q8_0 head rows kernel: compact and flagged rows equal the "
                "head GEMV's bits at 1..8 inputs\n";

@@ -646,11 +646,10 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
   // other), and the draft reads the compact rows: its candidates and argmax
   // run over the scored rows and the winners map back to token IDs. Without
   // it (every model unless it turns the trim on) this is upstream's path.
-  const auto* trim =
-      subset_rows == 0 && model_->head_trim() != nullptr &&
-              model_->head_trim()->draft
-          ? model_->head_trim()
-          : nullptr;
+  const auto* trim = subset_rows == 0 && model_->head_trim() != nullptr &&
+                             model_->head_trim()->draft
+                         ? model_->head_trim()
+                         : nullptr;
   const auto rows_of = [&](std::uint32_t i) {
     return static_cast<std::uint32_t>(trim != nullptr         ? trim->scored
                                       : slot[i] < subset_rows ? kSmall
@@ -704,10 +703,11 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
       if (!TrimHeadProject(base.mixed, n, true, error))
         return false;
     } else if (subset_rows != n &&
-               !DenseBatch(full_head,
-                           base.mixed + std::size_t{subset_rows} * full_head.cols,
-                           batch_logits_ + std::size_t{subset_rows} * kSmall,
-                           n - subset_rows, error)) {
+               !DenseBatch(
+                   full_head,
+                   base.mixed + std::size_t{subset_rows} * full_head.cols,
+                   batch_logits_ + std::size_t{subset_rows} * kSmall,
+                   n - subset_rows, error)) {
       return false;
     }
     for (std::uint32_t i = 0; i < n; ++i) {

@@ -541,10 +541,10 @@ void WideGraphChecks(const Executor& exec) {
         if (!exec.Forward(*replay, tokens, width, actual.data(),
                           Executor::ForwardMode::kVerify, &error))
           Throw("wide graph candidate", error);
-        RequireExact(expected, actual,
-                     "wide eager/replay logits differ: width=" +
-                         std::to_string(width) +
-                         " pass=" + std::to_string(pass));
+        RequireExact(
+            expected, actual,
+            "wide eager/replay logits differ: width=" + std::to_string(width) +
+                " pass=" + std::to_string(pass));
         const auto count = Access::Graphs(*replay);
         if ((pass == 0 && count != 0) || (pass == 1 && count == 0) ||
             (pass > 1 && count != graphs))
@@ -955,8 +955,8 @@ int LazyHeadAfterBatchChecks(const Executor& exec) {
       Throw("lazy head session", error);
     std::vector<std::int32_t> prompt(48);
     for (std::uint32_t t = 0; t < prompt.size(); ++t)
-      prompt[t] = static_cast<std::int32_t>((t * 2246822519U + salt) %
-                                            (vocab - 2));
+      prompt[t] =
+          static_cast<std::int32_t>((t * 2246822519U + salt) % (vocab - 2));
     if (!exec.Forward(*session, prompt, 0, nullptr,
                       Executor::ForwardMode::kPrefill, &error))
       Throw("lazy head prefill", error);
@@ -994,9 +994,8 @@ int LazyHeadAfterBatchChecks(const Executor& exec) {
     Throw("lazy head verification", error);
   // A threshold of 1 flags every row, so the lazy head deferred them all and
   // they still hold the compact set's values.
-  const bool deferred =
-      std::memcmp(eager_rows.data(), lazy_rows.data(),
-                  lazy_rows.size() * sizeof(float)) != 0;
+  const bool deferred = std::memcmp(eager_rows.data(), lazy_rows.data(),
+                                    lazy_rows.size() * sizeof(float)) != 0;
   if (!exec.ResolveDeferredHeadRows(0, kRows, lazy_rows.data(), &error)) {
     std::cout << "lazy head after a batched decode: " << error << '\n';
     return 1;

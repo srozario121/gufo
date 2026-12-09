@@ -221,7 +221,7 @@ public:
   /// The trimmed target head (head_trim.hpp): the set's rows of output() in a
   /// compact copy, and the token ID -> compact row map.
   struct HeadTrim {
-    DeviceTensor head;                     ///< rows = padded compact rows
+    DeviceTensor head;  ///< rows = padded compact rows
     /// The compact copy is of the Q6_K head (output_q6k(), Qwen4-35B-A3B's
     /// UD-Q4_K_XL), projected and re-read by the Q6_K head kernels; else of
     /// a Q8_0 output() (Flash-Next, Qwen4's UD-Q8_K_XL).

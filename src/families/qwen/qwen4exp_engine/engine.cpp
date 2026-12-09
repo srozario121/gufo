@@ -547,8 +547,7 @@ bool Model::LoadHeadTrim(const ModelOptions& options, std::string* error_msg) {
             << " of=" << vocab
             << " head=" << (device_->head_trim()->q6k ? "q6_k" : "q8_0")
             << " rows_kernel=" << (device_->head_trim()->rows_kernel ? 1 : 0)
-            << " draft_compact="
-            << (device_->head_trim()->draft ? 1 : 0)
+            << " draft_compact=" << (device_->head_trim()->draft ? 1 : 0)
             << " fallback_threshold=" << options.head_trim_threshold
             << " timing=" << (options.head_trim_timing ? 1 : 0)
             << " counters=" << (options.head_trim_counters ? 1 : 0)
@@ -2455,12 +2454,11 @@ bool Session::DecodeStep(std::size_t max_tokens,
     if (!pending.gpu_verification)
       verify_logits_.resize(std::max(
           verify_logits_.size(), pending.chain.size() * model_->VocabSize()));
-    if (!exec.Forward(*session_, pending.chain, pending.chain.size(),
-                      pending.gpu_verification ? nullptr
-                                               : verify_logits_.data(),
-                      rocm::Executor::ForwardMode::kVerify, error_msg, {}, {},
-                      pending.mtp_wide ? pending.head_mode
-                                       : rocm::kHeadChainInline))
+    if (!exec.Forward(
+            *session_, pending.chain, pending.chain.size(),
+            pending.gpu_verification ? nullptr : verify_logits_.data(),
+            rocm::Executor::ForwardMode::kVerify, error_msg, {}, {},
+            pending.mtp_wide ? pending.head_mode : rocm::kHeadChainInline))
       return false;
   } else if (pending.chain.size() > exec.max_speculative()) {
     // A wide copy, or an MTP chain past max_verify_rows() (PrepareDecode).
