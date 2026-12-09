@@ -1310,6 +1310,14 @@ endfunction()
   add_test(NAME voice_clear_desync_test COMMAND voice_clear_desync_test)
   set_tests_properties(voice_clear_desync_test PROPERTIES
     LABELS "cpu;server;audio" TIMEOUT 120)
+
+  # The voice chain (serve asr --voice-chain-*) with fake models and canned
+  # chat servers on loopback, through /v1/realtime end to end.
+  add_executable(voice_chain_test tests/serving/audio/voice_chain_test.cpp)
+  target_link_libraries(voice_chain_test PRIVATE gufo_http)
+  add_test(NAME voice_chain_test COMMAND voice_chain_test)
+  set_tests_properties(voice_chain_test PROPERTIES
+    LABELS "cpu;server;audio" TIMEOUT 60)
   endif()
 
   add_test(NAME serve_cli_test
