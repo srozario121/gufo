@@ -72,6 +72,19 @@ model's continuation identity fixtures change.
   serve/text.rs: pass.
 - clang-format: not installed; check-format.py not run.
 
+## Stock v0.41.0 baseline (for the port's GPU checks)
+
+- Image: `ai-sdlc/gufo-runtime-fork:v041stock-06aea4c2a05a`
+  (sha256:b84f63efeca5...), stock v0.41.0 (06aea4c2), built by window w041bld.
+- w041q8 (GPU, passed): Qwen4-35B-A3B UD-Q8_K_XL at HF revision 400b9113
+  loads on stock v0.41.0 (up in 15 s). tools190 row 189, the `<tool_call>`
+  logprob, is -0.0018 with MTP off and on; greedy output is identical with
+  MTP off and on; MTP takes 0.49 s against 0.98 s off for 26 tokens.
+- The port's Qwen4 checks compare against this image: with every fork
+  feature at its default the candidate must give the same logits, logprobs
+  and greedy text on the same fixtures, and the UD-Q8_K_XL trimmed head (row
+  189 above included) must keep the scored tokens' logits bit for bit.
+
 ## Still to run (nix host or devlab, one gate at a time)
 
 ```sh
