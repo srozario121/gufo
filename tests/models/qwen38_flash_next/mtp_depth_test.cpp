@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -60,9 +61,7 @@ bool SameState(const qfn::MtpLengthState& actual,
 }
 
 up::MtpLengthState Upstream(const qfn::MtpLengthState& state) {
-  up::MtpLengthState out;
-  std::memcpy(&out, &state, sizeof(out));
-  return out;
+  return std::bit_cast<up::MtpLengthState>(state);
 }
 
 void CheckConstants() {
