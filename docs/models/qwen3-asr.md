@@ -65,6 +65,29 @@ the joined text can differ from transcribing the whole recording at once.
 Gufo doesn't detect speech turns itself, revise earlier text, or return
 timestamps.
 
+## Spoken conversations
+
+`gufo serve asr` can also hold a spoken, tool-calling conversation on
+`/v1/realtime` (without `intent`): this model transcribes each user turn, an
+OpenAI-compatible chat server answers through its streaming
+`POST /v1/chat/completions` (reached directly, with no proxy), and a Qwen3-TTS
+CustomVoice model in the same process speaks the answer:
+
+```sh
+gufo serve asr --model models/Qwen3-ASR-1.7B \
+  --voice-chain-llm http://127.0.0.1:18091 --voice-chain-model qwen3.8-flash-next \
+  --voice-chain-tts models/Qwen3-TTS-12Hz-1.7B-CustomVoice --voice-chain-voice vivian
+```
+
+The first three options go together; `--voice-chain-voice` defaults to
+`vivian`. Session instructions and tools go to the chat server, and function
+calls and their outputs stay in the conversation. Speech starts at the end of
+the first sentence. An interrupted reply keeps the sentences the user heard,
+the cut one whole. Turns with no words get no answer, and reasoning is never
+spoken. Clients may pick any of the TTS model's speakers, set per-reply
+instructions or `tool_choice: "none"`, delete their latest turn, and ask for
+out-of-band replies, whose function calls cannot be answered.
+
 ## Serving
 
 Two requests can prepare audio at the same time; the GPU work runs one piece at

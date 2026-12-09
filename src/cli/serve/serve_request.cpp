@@ -161,6 +161,10 @@ server::SpeechServeConfig SpeechOf(const GufoCliServeSpeech& options) {
        Pairs(options.voice_languages, options.voice_language_count))
     speech.voice_lang_specs.emplace(Native(language.name),
                                     Native(language.value));
+  speech.voice_chain_llm = Native(options.voice_chain_llm);
+  speech.voice_chain_model = Native(options.voice_chain_model);
+  speech.voice_chain_tts = PathOf(options.voice_chain_tts);
+  speech.voice_chain_voice = Native(options.voice_chain_voice);
   return speech;
 }
 

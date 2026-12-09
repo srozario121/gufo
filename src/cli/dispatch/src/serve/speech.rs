@@ -26,6 +26,12 @@ pub struct GufoCliServeSpeech {
     /// `--voice-lang NAME=LANGUAGE`; names are unique.
     pub voice_languages: *const GufoCliServePair,
     pub voice_language_count: usize,
+    /// `asr` only: `--voice-chain-llm`, `--voice-chain-model`,
+    /// `--voice-chain-tts` and `--voice-chain-voice`; empty when not given.
+    pub voice_chain_llm: GufoCliBytes,
+    pub voice_chain_model: GufoCliBytes,
+    pub voice_chain_tts: GufoCliBytes,
+    pub voice_chain_voice: GufoCliBytes,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -38,6 +44,10 @@ pub(crate) struct Config {
     pub voices: Vec<(Vec<u8>, Vec<u8>)>,
     pub voice_texts: Vec<(Vec<u8>, Vec<u8>)>,
     pub voice_languages: Vec<(Vec<u8>, Vec<u8>)>,
+    pub voice_chain_llm: Vec<u8>,
+    pub voice_chain_model: Vec<u8>,
+    pub voice_chain_tts: Vec<u8>,
+    pub voice_chain_voice: Vec<u8>,
 }
 
 /// The arrays a `GufoCliServeSpeech` points into.
@@ -70,6 +80,10 @@ impl Config {
             voice_text_count: ffi.texts.len(),
             voice_languages: ffi.languages.as_ptr(),
             voice_language_count: ffi.languages.len(),
+            voice_chain_llm: GufoCliBytes::new(&self.voice_chain_llm),
+            voice_chain_model: GufoCliBytes::new(&self.voice_chain_model),
+            voice_chain_tts: GufoCliBytes::new(&self.voice_chain_tts),
+            voice_chain_voice: GufoCliBytes::new(&self.voice_chain_voice),
         };
         (config, ffi)
     }
@@ -85,6 +99,8 @@ pub(crate) struct Options {
     voice: Option<usize>,
     voice_language: Option<usize>,
     voice_text: Option<usize>,
+    /// `asr` only: the voice chain's LLM URL, model ID, TTS model and voice.
+    chain: Option<[usize; 4]>,
 }
 
 impl Command for Options {
@@ -132,6 +148,46 @@ impl Command for Options {
         );
         let names = add_served_model_names(&mut parser);
         let (mut voice, mut voice_language, mut voice_text) = (None, None, None);
+        let mut chain = None;
+        if !tts {
+            chain = Some([
+                parser.add(
+                    b"",
+                    b"--voice-chain-llm",
+                    b"URL",
+                    b"Hold spoken conversations on /v1/realtime: answer each transcribed turn \
+with this OpenAI-compatible chat server (base URL, e.g. http://127.0.0.1:8080); needs \
+--voice-chain-model and --voice-chain-tts",
+                    b"Voice chain",
+                    Kind::Bytes,
+                ),
+                parser.add(
+                    b"",
+                    b"--voice-chain-model",
+                    b"ID",
+                    b"Model ID sent to the --voice-chain-llm server",
+                    b"Voice chain",
+                    Kind::Bytes,
+                ),
+                parser.add(
+                    b"",
+                    b"--voice-chain-tts",
+                    b"DIR",
+                    b"Qwen3-TTS CustomVoice model that speaks the answers",
+                    b"Voice chain",
+                    Kind::Bytes,
+                ),
+                parser.add(
+                    b"",
+                    b"--voice-chain-voice",
+                    b"NAME",
+                    b"Speaker of the --voice-chain-tts model (default: vivian, or its first \
+speaker)",
+                    b"Voice chain",
+                    Kind::Bytes,
+                ),
+            ]);
+        }
         if tts {
             voice = Some(parser.add(
                 b"",
@@ -159,7 +215,18 @@ to a .txt sidecar beside the WAV (repeatable)",
                 Kind::Custom,
             ));
         }
-        Self { parser, tts, model, mmproj, context, names, voice, voice_language, voice_text }
+        Self {
+            parser,
+            tts,
+            model,
+            mmproj,
+            context,
+            names,
+            voice,
+            voice_language,
+            voice_text,
+            chain,
+        }
     }
     fn parser(&mut self) -> &mut Parser {
         &mut self.parser
@@ -214,7 +281,7 @@ pub(crate) fn parse(
     )?;
     let tts = options.tts;
     Ok(parsed.map(|(server, tokens, parsed)| {
-        let config = Config {
+        let mut config = Config {
             tts,
             model: parsed.bytes(options.model).unwrap_or_default(),
             mmproj: parsed.bytes(options.mmproj).unwrap_or_default(),
@@ -223,7 +290,14 @@ pub(crate) fn parse(
             voices,
             voice_texts,
             voice_languages,
+            ..Config::default()
         };
+        if let Some([llm, model, tts_dir, voice]) = options.chain {
+            config.voice_chain_llm = parsed.bytes(llm).unwrap_or_default();
+            config.voice_chain_model = parsed.bytes(model).unwrap_or_default();
+            config.voice_chain_tts = parsed.bytes(tts_dir).unwrap_or_default();
+            config.voice_chain_voice = parsed.bytes(voice).unwrap_or_default();
+        }
         (server, tokens, config)
     }))
 }

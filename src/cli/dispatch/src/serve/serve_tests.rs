@@ -97,6 +97,29 @@ fn modality_defaults_set_by_the_command_line() {
     let (_, _, config) = speech::parse(b"asr", &args(&[]), &[], &float).unwrap().unwrap();
     assert_eq!(config.context, 1024);
     assert!(speech::parse(b"asr", &args(&["--voice", "a=b"]), &[], &float).is_err());
+    // The voice chain's options exist for asr only and pass through as given.
+    assert!(config.voice_chain_llm.is_empty() && config.voice_chain_tts.is_empty());
+    let (_, _, config) = speech::parse(
+        b"asr",
+        &args(&[
+            "--voice-chain-llm=http://127.0.0.1:18091",
+            "--voice-chain-model",
+            "main",
+            "--voice-chain-tts",
+            "/models/tts",
+            "--voice-chain-voice",
+            "ryan",
+        ]),
+        &[],
+        &float,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(config.voice_chain_llm, b"http://127.0.0.1:18091");
+    assert_eq!(config.voice_chain_model, b"main");
+    assert_eq!(config.voice_chain_tts, b"/models/tts");
+    assert_eq!(config.voice_chain_voice, b"ryan");
+    assert!(speech::parse(b"tts", &args(&["--voice-chain-llm", "x"]), &[], &float).is_err());
     assert!(video::parse(&args(&["--help"]), &float).unwrap().is_none());
 }
 

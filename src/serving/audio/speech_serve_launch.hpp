@@ -28,6 +28,12 @@ struct SpeechServeConfig {
   std::map<std::string, std::string> voice_text_specs;
   /// `--voice-lang NAME=LANGUAGE`.
   std::map<std::string, std::string> voice_lang_specs;
+  /// `serve asr` only: spoken conversations through a chat server and a TTS
+  /// model of this process (the voice chain); all empty when off.
+  std::string voice_chain_llm;
+  std::string voice_chain_model;
+  std::filesystem::path voice_chain_tts;
+  std::string voice_chain_voice;
 };
 
 class ServeLaunchContext;

@@ -11,6 +11,12 @@ Model:
   -c, --context <N>               Context capacity per audio chunk (default: 1024)
       --served-model-name <NAME>  Public API model ID (repeatable; the first is primary)
 
+Voice chain:
+      --voice-chain-llm <URL>     Hold spoken conversations on /v1/realtime: answer each transcribed turn with this OpenAI-compatible chat server (base URL, e.g. http://127.0.0.1:8080); needs --voice-chain-model and --voice-chain-tts
+      --voice-chain-model <ID>    Model ID sent to the --voice-chain-llm server
+      --voice-chain-tts <DIR>     Qwen3-TTS CustomVoice model that speaks the answers
+      --voice-chain-voice <NAME>  Speaker of the --voice-chain-tts model (default: vivian, or its first speaker)
+
 Server:
   -i, --host <IP>              Bind address
   -p, --port <N>               Port to listen on

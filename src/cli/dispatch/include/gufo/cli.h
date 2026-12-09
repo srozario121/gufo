@@ -299,6 +299,12 @@ typedef struct GufoCliServeSpeech {
   size_t voice_text_count;
   const GufoCliServePair* voice_languages;
   size_t voice_language_count;
+  /* `asr` only: --voice-chain-llm, --voice-chain-model, --voice-chain-tts
+     and --voice-chain-voice; empty when not given. */
+  GufoCliBytes voice_chain_llm;
+  GufoCliBytes voice_chain_model;
+  GufoCliBytes voice_chain_tts;
+  GufoCliBytes voice_chain_voice;
 } GufoCliServeSpeech;
 
 typedef struct GufoCliServeEmbedding {

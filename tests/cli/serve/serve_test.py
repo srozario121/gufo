@@ -90,6 +90,28 @@ def main():
         assert ("--voice " in text) == (modality == "tts")
         assert "--served-model-name" in text
     check(["serve", "asr", "--voice", "x=y"], 2, "unexpected argument")
+    # The voice chain (205.1): asr only, its three flags together, an HTTP
+    # URL, then the TTS model loads before the ASR model.
+    text = check(["serve", "asr", "--help"], 0, "--voice-chain-llm <URL>")
+    assert "Voice chain:" in text and "--voice-chain-voice <NAME>" in text
+    assert "--voice-chain" not in check(["serve", "tts", "--help"], 0, "--voice")
+    check(["serve", "tts", "--voice-chain-llm", "http://x"], 2,
+          "unexpected argument")
+    chain = ["--voice-chain-llm", "http://127.0.0.1:9", "--voice-chain-model",
+             "m", "--voice-chain-tts", "/missing-tts"]
+    check(["serve", "asr", "--model", "/missing", *chain[:2]], 2,
+          "are required together")
+    check(["serve", "asr", "--model", "/missing", "--voice-chain-voice", "v"],
+          2, "are required together")
+    check(["serve", "asr", "--model", "/missing", "--voice-chain-llm",
+           "ftp://x", *chain[2:]], 2, "must be an http:// or https:// URL")
+    check(["serve", "asr", "--model", "/missing", *chain], 1,
+          "--voice-chain-tts")
+    # Negative control: without the flags, the ASR model fails as before and
+    # no chain is mentioned.
+    text = check(["serve", "asr", "--model", "/missing"], 1,
+                 "Error enabling Qwen3-ASR service")
+    assert "voice-chain" not in text and "voice_chain" not in text
     text = check(["transcribe", "--help"], 0, "--prompt")
     assert "--context" in text
 

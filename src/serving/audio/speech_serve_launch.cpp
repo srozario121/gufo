@@ -1,5 +1,6 @@
 #include "src/serving/audio/speech_serve_launch.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <fstream>
@@ -14,9 +15,11 @@
 #include <vector>
 
 #include "gufo/ext/registry.hpp"
+#include "src/runtime/logging/logging.hpp"
 #include "src/serving/audio/asr_service.hpp"
 #include "src/serving/audio/audio_buffer.hpp"
 #include "src/serving/audio/tts_service.hpp"
+#include "src/serving/audio/voice_chain.hpp"
 #include "src/serving/launch/serve_launch_context.hpp"
 #include "src/serving/launch/serve_process.hpp"
 
@@ -116,6 +119,84 @@ bool BuildVoicePresets(
   return true;
 }
 
+// `serve asr --voice-chain-*`: whether any is given, after checking that
+// the required ones come together.
+std::optional<bool> VoiceChainRequested(const SpeechServeConfig& config) {
+  const bool any =
+      !config.voice_chain_llm.empty() || !config.voice_chain_model.empty() ||
+      !config.voice_chain_tts.empty() || !config.voice_chain_voice.empty();
+  if (!any)
+    return false;
+  if (config.voice_chain_llm.empty() || config.voice_chain_model.empty() ||
+      config.voice_chain_tts.empty()) {
+    std::cerr << "Error: --voice-chain-llm, --voice-chain-model and "
+                 "--voice-chain-tts are required together\n";
+    return std::nullopt;
+  }
+  if (!config.voice_chain_llm.starts_with("http://") &&
+      !config.voice_chain_llm.starts_with("https://")) {
+    std::cerr << "Error: --voice-chain-llm must be an http:// or https:// "
+                 "URL\n";
+    return std::nullopt;
+  }
+  return true;
+}
+
+// Loads the chain's TTS model and picks its speaker; null after reporting
+// the error.
+std::shared_ptr<TtsService> LoadVoiceChainTts(const SpeechServeConfig& config,
+                                              std::string* speaker,
+                                              int* exit_code) {
+  std::shared_ptr<TtsService> tts;
+  *exit_code = 1;
+  try {
+    tts = std::make_shared<TtsService>(TtsServiceOptions{
+        .model_root = config.voice_chain_tts,
+        .projector_path = {},
+        .provider_options = {},
+        .native_context_tokens = 4096,
+        .validate_model = true,
+        .model_id = {},
+        .model_aliases = {},
+        .voices = {},
+        .voice_presets = {},
+        .runner = {},
+    });
+  } catch (const std::exception& error) {
+    std::cerr << "Error loading --voice-chain-tts: " << error.what() << '\n';
+    return nullptr;
+  }
+  if (!tts->ready()) {
+    std::cerr << "Error enabling --voice-chain-tts: "
+              << tts->initialization_error() << '\n';
+    return nullptr;
+  }
+  const auto& conditioning = tts->conditioning();
+  const auto voices = tts->voices();
+  if (!conditioning.unconditioned ||
+      conditioning.instructions == ext::TtsConditioningMode::kRequired ||
+      voices.empty()) {
+    std::cerr << "Error: --voice-chain-tts must be a Qwen3-TTS CustomVoice "
+                 "model with named speakers\n";
+    return nullptr;
+  }
+  *speaker = config.voice_chain_voice;
+  if (speaker->empty())
+    *speaker = std::ranges::find(voices, "vivian") != voices.end()
+                   ? std::string("vivian")
+                   : voices.front();
+  if (std::ranges::find(voices, *speaker) == voices.end()) {
+    std::string names;
+    for (const auto& name : voices)
+      names += (names.empty() ? "" : ", ") + name;
+    std::cerr << "Error: --voice-chain-voice '" << *speaker
+              << "' is not a speaker of the TTS model (" << names << ")\n";
+    *exit_code = 2;
+    return nullptr;
+  }
+  return tts;
+}
+
 }  // namespace
 
 std::optional<ServeResult> LaunchSpeechServer(ServeLaunchContext& context,
@@ -155,6 +236,9 @@ std::optional<ServeResult> LaunchSpeechServer(ServeLaunchContext& context,
               << '\n';
     return ServeResult{.exit_code = 2};
   }
+  const auto voice_chain = VoiceChainRequested(config);
+  if (!voice_chain)
+    return ServeResult{.exit_code = 2};
   ModelLoadLog load_log(subcommand, config.model);
   const auto& names = config.served_model_names;
   if (is_tts) {
@@ -191,17 +275,46 @@ std::optional<ServeResult> LaunchSpeechServer(ServeLaunchContext& context,
         "model=" + context.services().tts->model_id() +
         " sessions=1 context_tokens=" + std::to_string(config.context));
   } else {
+    AsrServiceOptions asr_options{
+        .model_root = config.model,
+        .projector_path = config.mmproj,
+        .provider_options = *provider_options,
+        .native_context_tokens = config.context,
+        .validate_model = true,
+        .model_id = PrimaryModelName(names),
+        .model_aliases = ModelAliases(names),
+        .runner = {},
+    };
+    // The chain transcribes with the service it is part of, which exists
+    // only once constructed; conversations open after that.
+    auto chain_asr = std::make_shared<AsrService*>(nullptr);
+    std::string chain_speaker;
+    if (*voice_chain) {
+      int exit_code = 1;
+      auto chain_tts = LoadVoiceChainTts(config, &chain_speaker, &exit_code);
+      if (!chain_tts)
+        return ServeResult{.exit_code = exit_code};
+      asr_options.voice =
+          [chain_asr,
+           chat = CreateHttpChainChatClient(config.voice_chain_llm,
+                                            config.voice_chain_model),
+           synthesizer = CreateTtsChainSynthesizer(chain_tts, chain_speaker)](
+              std::uint32_t rate,
+              std::string* error) -> std::unique_ptr<VoiceConversation> {
+        if (*chain_asr == nullptr) {
+          *error = "the ASR service is not ready";
+          return nullptr;
+        }
+        return CreateChainConversation(
+            {.chat = chat,
+             .transcriber = CreateAsrChainTranscriber(*chain_asr),
+             .synthesizer = synthesizer},
+            rate, error);
+      };
+    }
     try {
-      context.services().asr = std::make_shared<AsrService>(AsrServiceOptions{
-          .model_root = config.model,
-          .projector_path = config.mmproj,
-          .provider_options = *provider_options,
-          .native_context_tokens = config.context,
-          .validate_model = true,
-          .model_id = PrimaryModelName(names),
-          .model_aliases = ModelAliases(names),
-          .runner = {},
-      });
+      context.services().asr =
+          std::make_shared<AsrService>(std::move(asr_options));
     } catch (const std::exception& error) {
       std::cerr << "Error loading Qwen3-ASR: " << error.what() << '\n';
       return ServeResult{.exit_code = 1};
@@ -211,6 +324,12 @@ std::optional<ServeResult> LaunchSpeechServer(ServeLaunchContext& context,
                 << context.services().asr->initialization_error() << '\n';
       return ServeResult{.exit_code = 1};
     }
+    *chain_asr = context.services().asr.get();
+    if (*voice_chain)
+      Logger::Info("asr", "event=voice_chain llm=" + config.voice_chain_llm +
+                              " model=" + config.voice_chain_model +
+                              " tts=" + config.voice_chain_tts.string() +
+                              " voice=" + chain_speaker);
     load_log.Complete(
         "model=" + context.services().asr->model_id() +
         " sessions=1 context_tokens=" + std::to_string(config.context));
