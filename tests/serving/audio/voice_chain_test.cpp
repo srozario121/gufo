@@ -15,19 +15,25 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "src/formats/json/cpp/json.hpp"
+#include "src/platform/crypto/sha256.hpp"
 #include "src/platform/os/net.hpp"
 #include "src/serving/api/api_routes.hpp"
 #include "src/serving/audio/asr_service.hpp"
@@ -1259,9 +1265,391 @@ void RealtimeTruncateAfterNextTurn() {
         "First one. Second one here.");
 }
 
+// The server side of the voice delegate's re-entry vectors. The re-entry
+// policy stays in the client, which replays the same file. Each vector's events
+// and expected actions, merged by time (an event before an action at the same
+// time), become what a client sends:
+// - a user turn: audio, then a commit;
+// - a reply to it: response.create;
+// - an injected job result: a tagged user-text item, then response.create;
+// - a barge-in during the spoken result: response.cancel, then a truncate.
+// The chat server's requests must hold the conversation in that order.
+constexpr std::string_view kVectorsSha256 =
+    "bfde2ba9c60e6957c6daf811f48141cd4bc2a125fdab86992e77923be9ad09e4";
+
+enum class StepKind { kTyped, kAudio, kRespond, kInject, kBargeIn };
+struct Step {
+  StepKind kind;
+  std::string text;  // the tagged item of an injection
+  bool barged{false};
+};
+
+std::vector<Step> PlanVector(const json::Value& vector) {
+  struct Entry {
+    double t;
+    int order;  // events first at the same time, then actions
+    const json::Value* value;
+  };
+  std::vector<Entry> line;
+  for (const auto& event : vector.find("events")->items())
+    line.push_back({event.member_double("t"), 0, &event});
+  std::set<std::string> partial;  // jobs whose spoken result is cut
+  for (const auto& action : vector.find("expect")->items()) {
+    line.push_back({action.member_double("t"), 1, &action});
+    if (action.member_str("action") == "heard" &&
+        action.member_str("heard") == "partial")
+      partial.insert(action.member_str("job"));
+  }
+  std::stable_sort(line.begin(), line.end(), [](const auto& a, const auto& b) {
+    return a.t != b.t ? a.t < b.t : a.order < b.order;
+  });
+  std::vector<Step> steps;
+  bool turn = false;      // a committed user turn awaits its reply
+  bool injected = false;  // the next response.created is an injection's
+  for (const auto& entry : line) {
+    const auto& value = *entry.value;
+    if (entry.order == 1) {
+      const auto action = value.member_str("action");
+      if (action == "inject") {
+        steps.push_back({StepKind::kInject, value.member_str("text"),
+                         partial.contains(value.member_str("job"))});
+        injected = true;
+      } else if (action == "heard" && value.member_str("heard") == "partial") {
+        steps.push_back({StepKind::kBargeIn, {}});
+      }
+      continue;  // heard full and drop send nothing
+    }
+    const auto type = value.member_str("type");
+    if (type == "input_audio_buffer.speech_stopped") {
+      steps.push_back({StepKind::kAudio, {}});
+      turn = true;
+    } else if (type == "response.created") {
+      if (injected) {
+        injected = false;
+      } else if (turn) {
+        steps.push_back({StepKind::kRespond, {}});
+        turn = false;
+      } else {
+        // A reply already under way when the vector starts.
+        steps.push_back({StepKind::kTyped, {}});
+      }
+    }
+  }
+  return steps;
+}
+
+using History = std::vector<std::pair<std::string, std::string>>;
+
+void ReplayVector(const json::Value& vector) {
+  const auto name = vector.member_str("name");
+  const auto steps = PlanVector(vector);
+  const std::string head =
+      "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+      "Transfer-Encoding: chunked\r\n\r\n";
+  const std::vector<std::string> ok{head, HexChunk(Content("Ok.") + Finish()),
+                                    "0\r\n\r\n"};
+  // The canned replies, and the history each chat request must carry.
+  std::vector<std::vector<std::string>> replies;
+  std::vector<History> expected;
+  History history;
+  for (const auto& step : steps) {
+    switch (step.kind) {
+      case StepKind::kTyped:
+        history.emplace_back("user", "Earlier question.");
+        expected.push_back(history);
+        replies.push_back(ok);
+        history.emplace_back("assistant", "Ok.");
+        break;
+      case StepKind::kAudio:
+        history.emplace_back("user", "user speaks");
+        break;
+      case StepKind::kRespond:
+        expected.push_back(history);
+        replies.push_back(ok);
+        history.emplace_back("assistant", "Ok.");
+        break;
+      case StepKind::kInject:
+        history.emplace_back("user", step.text);
+        expected.push_back(history);
+        if (step.barged) {
+          // Two sentences, then a silent server: the user barges in meanwhile,
+          // and the truncate keeps the first sentence (20 ms heard).
+          replies.push_back({head, HexChunk(Content("First one. Second one. ")),
+                             "@sleep 1500",
+                             HexChunk(Content("Third one.") + Finish()),
+                             "0\r\n\r\n"});
+          history.emplace_back("assistant", "First one.");
+        } else {
+          replies.push_back(
+              {head, HexChunk(Content("Noted.") + Finish()), "0\r\n\r\n"});
+          history.emplace_back("assistant", "Noted.");
+        }
+        break;
+      case StepKind::kBargeIn:
+        break;
+    }
+  }
+  CannedServer chat(replies);
+
+  auto synth = std::make_shared<FakeSynth>();
+  auto holder = std::make_shared<AsrService*>(nullptr);
+  auto asr = std::make_shared<AsrService>(AsrServiceOptions{
+      .validate_model = false,
+      .model_id = "voice",
+      .runner =
+          [](const gufo::ext::TranscriptionRequest&, const auto&,
+             gufo::ext::TranscriptionResult* out, std::string*) {
+            out->text = "user speaks";
+            out->chunks = 1;
+            return true;
+          },
+      .voice =
+          [holder, synth, url = chat.url()](std::uint32_t rate,
+                                            std::string* error) {
+            return CreateChainConversation(
+                {.chat = CreateHttpChainChatClient(url, "main-model"),
+                 .transcriber = CreateAsrChainTranscriber(*holder),
+                 .synthesizer = synth},
+                rate, error);
+          }});
+  *holder = asr.get();
+  HttpServer server("127.0.0.1", 0, nullptr, nullptr, nullptr, asr, {});
+  std::string error;
+  CHECK(server.start(&error));
+  std::jthread worker([&] { server.run(); });
+
+  std::vector<json::Value> log;
+  std::size_t truncations = 0;
+  {
+    RealtimeClient client(server.port());
+    CHECK(client.ok());
+    json::Value event;
+    CHECK(client.WaitFor("session.created", &event, &log));
+    std::string playing;  // the injected reply the user barges into
+    const auto user_text = [&](const std::string& text) {
+      auto quoted = json::Value::object();
+      quoted["text"] = text;
+      return client.Text(
+          R"({"type":"conversation.item.create","item":{"type":"message",)"
+          R"("role":"user","content":[{"type":"input_text","text":)" +
+          quoted.find("text")->dump() + "}]}}");
+    };
+    const auto completed = [&] {
+      CHECK(client.WaitFor("response.done", &event, &log));
+      CHECK(event.find("response")->member_str("status") == "completed");
+    };
+    for (const auto& step : steps) {
+      switch (step.kind) {
+        case StepKind::kTyped:
+          CHECK(user_text("Earlier question."));
+          CHECK(client.Text(R"({"type":"response.create"})"));
+          completed();
+          break;
+        case StepKind::kAudio: {
+          std::string pcm(24000 * 2, '\0');
+          for (std::size_t i = 0; i < pcm.size(); i += 2)
+            pcm[i + 1] = static_cast<char>(i % 200 < 100 ? 0x20 : 0xE0);
+          auto append = json::Value::object();
+          append["type"] = "input_audio_buffer.append";
+          append["audio"] = EncodeAudioBase64(pcm);
+          CHECK(client.Text(append.dump()));
+          CHECK(client.Text(R"({"type":"input_audio_buffer.commit"})"));
+          CHECK(client.WaitFor("input_audio_buffer.committed", &event, &log));
+          break;
+        }
+        case StepKind::kRespond:
+          CHECK(client.Text(R"({"type":"response.create"})"));
+          completed();
+          break;
+        case StepKind::kInject:
+          CHECK(user_text(step.text));
+          CHECK(client.Text(R"({"type":"response.create"})"));
+          if (step.barged) {
+            CHECK(client.WaitFor("response.output_item.added", &event, &log));
+            playing = event.find("item")->member_str("id");
+            for (int i = 0; i < 4; ++i)
+              CHECK(
+                  client.WaitFor("response.output_audio.delta", &event, &log));
+          } else {
+            completed();
+          }
+          break;
+        case StepKind::kBargeIn: {
+          CHECK(!playing.empty());
+          CHECK(client.Text(R"({"type":"response.cancel"})"));
+          CHECK(client.WaitFor("response.done", &event, &log));
+          CHECK(event.find("response")->member_str("status") == "cancelled");
+          CHECK(client.Text(
+              R"({"type":"conversation.item.truncate","item_id":")" + playing +
+              R"(","content_index":0,"audio_end_ms":20})"));
+          json::Value truncated;
+          CHECK(client.Next(&truncated));
+          log.push_back(truncated);
+          CHECK(truncated.member_str("type") == "conversation.item.truncated");
+          CHECK(truncated.member_str("item_id") == playing);
+          ++truncations;
+          playing.clear();
+          break;
+        }
+      }
+    }
+  }
+  server.stop();
+  worker.join();
+
+  CHECK(Count(log, "error") == 0);
+  const auto& requests = chat.Requests();
+  if (requests.size() != expected.size())
+    std::fprintf(stderr,
+                 "voice_chain_test: vector '%s': %zu chat requests, want %zu\n",
+                 name.c_str(), requests.size(), expected.size());
+  CHECK(requests.size() == expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    const auto body = chat.Body(i);
+    const auto& sent = body.find("messages")->items();
+    bool same = sent.size() == expected[i].size();
+    for (std::size_t m = 0; same && m < sent.size(); ++m)
+      same = sent[m].member_str("role") == expected[i][m].first &&
+             sent[m].member_str("content") == expected[i][m].second;
+    if (!same)
+      std::fprintf(stderr,
+                   "voice_chain_test: vector '%s', request %zu sent %s\n",
+                   name.c_str(), i, body.find("messages")->dump().c_str());
+    CHECK(same);
+  }
+  std::size_t cut = 0;
+  for (const auto& step : steps)
+    cut += step.kind == StepKind::kBargeIn ? 1 : 0;
+  CHECK(truncations == cut);
+}
+
+void ReentryVectors() {
+  const std::filesystem::path path = VOICE_REENTRY_VECTORS;
+  // A byte-for-byte copy of the client's re-entry vectors, pinned here;
+  // update the copy and the pin together.
+  CHECK(gufo::crypto::Sha256FileHex(path) == kVectorsSha256);
+  std::ifstream in(path, std::ios::binary);
+  std::stringstream text;
+  text << in.rdbuf();
+  const auto file = json::parse(text.str());
+  CHECK(file.find("schema")->as_size() == 1);
+  const auto& vectors = file.find("vectors")->items();
+  CHECK(vectors.size() == 10);
+  std::size_t injections = 0, cuts = 0;
+  for (const auto& vector : vectors) {
+    for (const auto& step : PlanVector(vector)) {
+      injections += step.kind == StepKind::kInject ? 1 : 0;
+      cuts += step.kind == StepKind::kBargeIn ? 1 : 0;
+    }
+    ReplayVector(vector);
+  }
+  // Negative control on the planner: the file's nine injections and one
+  // barge-in are all replayed.
+  CHECK(injections == 9 && cuts == 1);
+}
+
+// A delegate_task call answered at once with the job's id (the job layer
+// returns before admission), then a spoken acknowledgement.
+void RealtimeDelegateTaskImmediateOutput() {
+  auto call = json::Value::object();
+  call["tool_calls"] = json::parse(
+      R"([{"index":0,"id":"call_dt","type":"function","function":{"name":"delegate_task","arguments":"{\"task\":\"check which tests fail on main\"}"}}])");
+  const std::string head =
+      "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+      "Transfer-Encoding: chunked\r\n\r\n";
+  CannedServer chat(std::vector<std::vector<std::string>>{
+      {head, HexChunk(Chunk(call) + Finish("tool_calls")), "0\r\n\r\n"},
+      {head, HexChunk(Content("Started.") + Finish()), "0\r\n\r\n"}});
+  auto synth = std::make_shared<FakeSynth>();
+  auto holder = std::make_shared<AsrService*>(nullptr);
+  auto asr = std::make_shared<AsrService>(AsrServiceOptions{
+      .validate_model = false,
+      .model_id = "voice",
+      .runner =
+          [](const gufo::ext::TranscriptionRequest&, const auto&,
+             gufo::ext::TranscriptionResult* out, std::string*) {
+            out->text = "unused";
+            out->chunks = 1;
+            return true;
+          },
+      .voice =
+          [holder, synth, url = chat.url()](std::uint32_t rate,
+                                            std::string* error) {
+            return CreateChainConversation(
+                {.chat = CreateHttpChainChatClient(url, "main-model"),
+                 .transcriber = CreateAsrChainTranscriber(*holder),
+                 .synthesizer = synth},
+                rate, error);
+          }});
+  *holder = asr.get();
+  HttpServer server("127.0.0.1", 0, nullptr, nullptr, nullptr, asr, {});
+  std::string error;
+  CHECK(server.start(&error));
+  std::jthread worker([&] { server.run(); });
+  std::vector<json::Value> log;
+  std::string call_id;
+  {
+    RealtimeClient client(server.port());
+    CHECK(client.ok());
+    json::Value event;
+    CHECK(client.WaitFor("session.created", &event, &log));
+    CHECK(client.Text(
+        R"({"type":"session.update","session":{"type":"realtime",)"
+        R"("tools":[{"type":"function","name":"delegate_task","description":"Start a background task",)"
+        R"("parameters":{"type":"object"}}]}})"));
+    CHECK(client.WaitFor("session.updated", &event, &log));
+    CHECK(client.Text(
+        R"({"type":"conversation.item.create","item":{"type":"message",)"
+        R"("role":"user","content":[{"type":"input_text",)"
+        R"("text":"Check which tests fail on main."}]}})"));
+    CHECK(client.Text(R"({"type":"response.create"})"));
+    CHECK(
+        client.WaitFor("response.function_call_arguments.done", &event, &log));
+    CHECK(event.member_str("name") == "delegate_task");
+    call_id = event.member_str("call_id");
+    CHECK(client.WaitFor("response.done", &event, &log));
+    CHECK(event.find("response")->member_str("status") == "completed");
+    auto output = json::Value::object();
+    output["type"] = "conversation.item.create";
+    output["item"] = json::Value::object();
+    output["item"]["type"] = "function_call_output";
+    output["item"]["call_id"] = call_id;
+    output["item"]["output"] = R"({"job":"j1a2b3c","status":"queued"})";
+    CHECK(client.Text(output.dump()));
+    CHECK(client.Text(R"({"type":"response.create"})"));
+    CHECK(client.WaitFor("response.done", &event, &log));
+    CHECK(event.find("response")->member_str("status") == "completed");
+  }
+  server.stop();
+  worker.join();
+  CHECK(!call_id.empty() && Count(log, "error") == 0);
+  CHECK((synth->texts == std::vector<std::string>{"Started."}));
+  CHECK(chat.Requests().size() == 2);
+  const auto second = chat.Body(1);
+  const auto& sent = second.find("messages")->items();
+  if (sent.size() != 3 || sent[1].member_str("role") != "assistant")
+    std::fprintf(stderr, "voice_chain_test: delegate_task request 1 sent %s\n",
+                 second.find("messages")->dump().c_str());
+  CHECK(sent.size() == 3);
+  CHECK(sent[1].member_str("role") == "assistant" &&
+        sent[1].find("tool_calls")->items()[0].member_str("id") == "call_dt");
+  CHECK(sent[2].member_str("role") == "tool" &&
+        sent[2].member_str("tool_call_id") == "call_dt" &&
+        sent[2].member_str("content") ==
+            R"({"job":"j1a2b3c","status":"queued"})");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  // "reentry": only the delegate re-entry cases, so a mutant must fail one
+  // of them rather than an earlier case.
+  if (argc > 1 && std::string_view(argv[1]) == "reentry") {
+    RealtimeDelegateTaskImmediateOutput();
+    ReentryVectors();
+    std::puts("voice_chain_test: reentry ok");
+    return 0;
+  }
   SpokenTurnStreamsTextAndSpeech();
   TextTurn();
   ToolCallThenAnswer();
@@ -1278,6 +1666,8 @@ int main() {
   HttpClientCancelsWhileSilent();
   RealtimeSpokenToolRoundTrip();
   RealtimeTruncateAfterNextTurn();
+  RealtimeDelegateTaskImmediateOutput();
+  ReentryVectors();
   std::puts("voice_chain_test: ok");
   return 0;
 }

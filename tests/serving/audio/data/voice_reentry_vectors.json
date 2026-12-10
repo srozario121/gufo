@@ -1,0 +1,179 @@
+{
+  "schema": 1,
+  "spec": "docs/evaluation/voice-to-voice/delegate-reentry.md",
+  "model": "scripts/pi-delegate/voice_reentry.py",
+  "defaults": {"quiet_ms": 700, "reply_wait_ms": 1500, "poll_only": false},
+  "vectors": [
+    {
+      "name": "idle: a result while nobody speaks is injected at once, then heard whole",
+      "events": [
+        {"t": 5000, "type": "job.finished", "job": "j1", "status": "done", "text": "The README holds one line."},
+        {"t": 5050, "type": "response.created"},
+        {"t": 5100, "type": "client.playback_started"},
+        {"t": 5400, "type": "response.done"},
+        {"t": 7000, "type": "client.playback_ended"}
+      ],
+      "expect": [
+        {"t": 5000, "action": "inject", "job": "j1", "status": "done",
+         "text": "<delegate-result job=\"j1\" status=\"done\">The README holds one line.</delegate-result>"},
+        {"t": 7000, "action": "heard", "job": "j1", "heard": "full"}
+      ]
+    },
+    {
+      "name": "a result during a playing reply waits for the reply's end, then quiet_ms of silence",
+      "events": [
+        {"t": 1000, "type": "response.created"},
+        {"t": 1100, "type": "client.playback_started"},
+        {"t": 1500, "type": "job.finished", "job": "j1", "status": "done", "text": "Done."},
+        {"t": 1800, "type": "response.done"},
+        {"t": 4000, "type": "client.playback_ended"},
+        {"t": 4500, "type": "tick"},
+        {"t": 4700, "type": "tick"},
+        {"t": 4750, "type": "response.created"},
+        {"t": 4800, "type": "client.playback_started"},
+        {"t": 5000, "type": "response.done"},
+        {"t": 6000, "type": "client.playback_ended"}
+      ],
+      "expect": [
+        {"t": 4700, "action": "inject", "job": "j1", "status": "done",
+         "text": "<delegate-result job=\"j1\" status=\"done\">Done.</delegate-result>"},
+        {"t": 6000, "action": "heard", "job": "j1", "heard": "full"}
+      ]
+    },
+    {
+      "name": "a late result after an intervening user turn: the user's turn is answered first, the result at the next silence",
+      "events": [
+        {"t": 500, "type": "input_audio_buffer.speech_started"},
+        {"t": 1000, "type": "job.finished", "job": "j1", "status": "done", "text": "Two tests fail."},
+        {"t": 2000, "type": "input_audio_buffer.speech_stopped"},
+        {"t": 2800, "type": "tick"},
+        {"t": 2900, "type": "response.created"},
+        {"t": 3000, "type": "client.playback_started"},
+        {"t": 3300, "type": "response.done"},
+        {"t": 5000, "type": "client.playback_ended"},
+        {"t": 5600, "type": "tick"},
+        {"t": 5700, "type": "tick"},
+        {"t": 5750, "type": "response.created"},
+        {"t": 5800, "type": "client.playback_started"},
+        {"t": 6000, "type": "response.done"},
+        {"t": 7500, "type": "client.playback_ended"}
+      ],
+      "expect": [
+        {"t": 5700, "action": "inject", "job": "j1", "status": "done",
+         "text": "<delegate-result job=\"j1\" status=\"done\">Two tests fail.</delegate-result>"},
+        {"t": 7500, "action": "heard", "job": "j1", "heard": "full"}
+      ]
+    },
+    {
+      "name": "no reply to the user's turn: after reply_wait_ms the silence counts",
+      "events": [
+        {"t": 1000, "type": "input_audio_buffer.speech_started"},
+        {"t": 1200, "type": "job.finished", "job": "j1", "status": "done", "text": "Done."},
+        {"t": 2000, "type": "input_audio_buffer.speech_stopped"},
+        {"t": 3000, "type": "tick"},
+        {"t": 3500, "type": "tick"}
+      ],
+      "expect": [
+        {"t": 3500, "action": "inject", "job": "j1", "status": "done",
+         "text": "<delegate-result job=\"j1\" status=\"done\">Done.</delegate-result>"}
+      ]
+    },
+    {
+      "name": "barge-in during the spoken summary: heard partial, never spoken again",
+      "events": [
+        {"t": 1000, "type": "job.finished", "job": "j1", "status": "done", "text": "A long summary."},
+        {"t": 1050, "type": "response.created"},
+        {"t": 1100, "type": "client.playback_started"},
+        {"t": 1600, "type": "input_audio_buffer.speech_started"},
+        {"t": 1620, "type": "client.playback_ended"},
+        {"t": 1650, "type": "response.done"},
+        {"t": 2500, "type": "input_audio_buffer.speech_stopped"},
+        {"t": 2600, "type": "response.created"},
+        {"t": 2700, "type": "response.done"},
+        {"t": 10000, "type": "tick"}
+      ],
+      "expect": [
+        {"t": 1000, "action": "inject", "job": "j1", "status": "done",
+         "text": "<delegate-result job=\"j1\" status=\"done\">A long summary.</delegate-result>"},
+        {"t": 1600, "action": "heard", "job": "j1", "heard": "partial"}
+      ]
+    },
+    {
+      "name": "two results pending: one per silence, oldest first",
+      "events": [
+        {"t": 900, "type": "response.created"},
+        {"t": 950, "type": "client.playback_started"},
+        {"t": 1200, "type": "job.finished", "job": "j2", "status": "done", "text": "Second.", "finished": 1150},
+        {"t": 1200, "type": "job.finished", "job": "j1", "status": "done", "text": "First.", "finished": 1100},
+        {"t": 1300, "type": "response.done"},
+        {"t": 2000, "type": "client.playback_ended"},
+        {"t": 2700, "type": "tick"},
+        {"t": 2750, "type": "response.created"},
+        {"t": 2800, "type": "client.playback_started"},
+        {"t": 3000, "type": "response.done"},
+        {"t": 4000, "type": "client.playback_ended"},
+        {"t": 4500, "type": "tick"},
+        {"t": 4700, "type": "tick"},
+        {"t": 4750, "type": "response.created"},
+        {"t": 4800, "type": "client.playback_started"},
+        {"t": 5000, "type": "response.done"},
+        {"t": 6000, "type": "client.playback_ended"}
+      ],
+      "expect": [
+        {"t": 2700, "action": "inject", "job": "j1", "status": "done",
+         "text": "<delegate-result job=\"j1\" status=\"done\">First.</delegate-result>"},
+        {"t": 4000, "action": "heard", "job": "j1", "heard": "full"},
+        {"t": 4700, "action": "inject", "job": "j2", "status": "done",
+         "text": "<delegate-result job=\"j2\" status=\"done\">Second.</delegate-result>"},
+        {"t": 6000, "action": "heard", "job": "j2", "heard": "full"}
+      ]
+    },
+    {
+      "name": "a failure is injected as a short note; a text-only reply ends at response.done",
+      "events": [
+        {"t": 1000, "type": "job.finished", "job": "j3", "status": "failed", "text": "runner exited 9"},
+        {"t": 1050, "type": "response.created"},
+        {"t": 1500, "type": "response.done"}
+      ],
+      "expect": [
+        {"t": 1000, "action": "inject", "job": "j3", "status": "failed",
+         "text": "<delegate-result job=\"j3\" status=\"failed\">runner exited 9</delegate-result>"},
+        {"t": 1500, "action": "heard", "job": "j3", "heard": "full"}
+      ]
+    },
+    {
+      "name": "a refusal is injected like a failure, and its text is escaped",
+      "events": [
+        {"t": 2000, "type": "job.finished", "job": "j4", "status": "refused", "text": "voice <window> busy & full"}
+      ],
+      "expect": [
+        {"t": 2000, "action": "inject", "job": "j4", "status": "refused",
+         "text": "<delegate-result job=\"j4\" status=\"refused\">voice &lt;window&gt; busy &amp; full</delegate-result>"}
+      ]
+    },
+    {
+      "name": "a result already read by task_status is dropped, not injected",
+      "events": [
+        {"t": 900, "type": "response.created"},
+        {"t": 950, "type": "client.playback_started"},
+        {"t": 1000, "type": "job.finished", "job": "j1", "status": "done", "text": "Done."},
+        {"t": 1200, "type": "job.read", "job": "j1"},
+        {"t": 1300, "type": "response.done"},
+        {"t": 2000, "type": "client.playback_ended"},
+        {"t": 3000, "type": "tick"}
+      ],
+      "expect": [
+        {"t": 1200, "action": "drop", "job": "j1", "why": "read"}
+      ]
+    },
+    {
+      "name": "poll_only (VoiceChat's default in 256.4): nothing is injected; task_status is the only path",
+      "config": {"poll_only": true},
+      "events": [
+        {"t": 1000, "type": "job.finished", "job": "j1", "status": "done", "text": "Done."},
+        {"t": 5000, "type": "tick"}
+      ],
+      "expect": []
+    }
+  ]
+}

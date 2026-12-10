@@ -1315,6 +1315,10 @@ endfunction()
   # chat servers on loopback, through /v1/realtime end to end.
   add_executable(voice_chain_test tests/serving/audio/voice_chain_test.cpp)
   target_link_libraries(voice_chain_test PRIVATE gufo_http)
+  # The voice delegate's re-entry vectors, copied byte for byte from their
+  # specification and pinned by sha256 in the test.
+  target_compile_definitions(voice_chain_test PRIVATE
+    VOICE_REENTRY_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/tests/serving/audio/data/voice_reentry_vectors.json")
   add_test(NAME voice_chain_test COMMAND voice_chain_test)
   set_tests_properties(voice_chain_test PROPERTIES
     LABELS "cpu;server;audio" TIMEOUT 60)
