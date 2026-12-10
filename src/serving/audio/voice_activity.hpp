@@ -28,6 +28,13 @@ struct VadSettings {
 /// one; a turn with less than kMinSpeechMs of voiced frames is noise. While
 /// guarded (the reply is still playing on the client), a start needs 12 dB
 /// more and -38 dBFS, so the reply's echo does not start a turn.
+///
+/// The three seconds start out filled with a quiet seed (the silence level
+/// less the margin), so a user who speaks from the first frame is not heard
+/// against a floor learned from their own speech. Steady sound from the start
+/// (the first 300 ms all above -50 dBFS and within 3 dB, as a fan or a hum)
+/// replaces the seed with what was heard: it is the floor, not speech. Until
+/// that is decided, no turn starts; a start found meanwhile keeps its sample.
 class VoiceActivity {
 public:
   static constexpr int kMinSpeechMs = 200;
@@ -45,7 +52,10 @@ public:
   VoiceActivity(VadSettings settings, std::uint32_t rate)
       : frame_(rate / 50),
         silence_frames_(std::max(1, settings.silence_duration_ms / 20)),
-        margin_db_(6.0 + 24.0 * std::clamp(settings.threshold, 0.0, 1.0)) {}
+        margin_db_(6.0 + 24.0 * std::clamp(settings.threshold, 0.0, 1.0)) {
+    levels_.fill(kSilenceDb - margin_db_);
+    next_ = levels_.size();
+  }
   [[nodiscard]] bool speaking() const noexcept { return speaking_; }
   std::vector<Event> Push(std::span<const float> samples) {
     std::vector<Event> events;
@@ -65,9 +75,26 @@ private:
   static constexpr int kStartFrames = 5;
   static constexpr double kSilenceDb = -50.0, kGuardedDb = -38.0;
   static constexpr double kGuardMarginDb = 12.0;
+  static constexpr std::size_t kSteadyFrames = 15;  // 300 ms
+  static constexpr double kSteadyRangeDb = 3.0;
   void Frame(std::size_t end, std::vector<Event>* events) {
     const double level =
         10.0 * std::log10(energy_ / double(frame_) + 1e-12);  // dBFS
+    bool deciding = seeded_ && early_count_ < kSteadyFrames;
+    if (deciding) {
+      early_[early_count_++] = level;
+      if (early_count_ == kSteadyFrames) {
+        deciding = false;
+        const auto [low, high] = std::ranges::minmax(early_);
+        if (low > kSilenceDb && high - low <= kSteadyRangeDb) {
+          // Steady from the start: what was heard is the floor.
+          std::copy(early_.begin(), early_.end() - 1, levels_.begin());
+          next_ = kSteadyFrames - 1;
+          seeded_ = false;
+          run_ = 0;
+        }
+      }
+    }
     levels_[next_++ % levels_.size()] = level;
     const auto filled = std::min(next_, levels_.size());
     std::array<double, 150> sorted;
@@ -82,7 +109,7 @@ private:
           !guarded_ ||
           (level > kGuardedDb && level > floor + margin_db_ + kGuardMarginDb);
       run_ = voiced && loud ? run_ + 1 : 0;
-      if (run_ >= kStartFrames) {
+      if (run_ >= kStartFrames && !deciding) {
         speaking_ = true;
         quiet_ = 0;
         voiced_ = run_;
@@ -105,7 +132,10 @@ private:
   int silence_frames_;
   double margin_db_;
   double energy_{0};
-  std::array<double, 150> levels_{};  // three seconds of frame levels
+  std::array<double, 150> levels_{};           // three seconds of frame levels
+  std::array<double, kSteadyFrames> early_{};  // the first 300 ms
+  std::size_t early_count_{0};
+  bool seeded_{true};
   std::size_t filled_{0}, next_{0};
   std::uint64_t position_{0};
   int run_{0}, quiet_{0}, voiced_{0};

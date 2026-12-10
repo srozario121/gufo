@@ -420,6 +420,95 @@ void VoiceActivityDetects() {
       started = started || (event.start && event.sample > 24000 * 4);
   assert(!started);
 }
+// The seeded floor: a user who speaks from the first frame is one turn, and
+// steady sound from the start is the floor, not a turn.
+void VoiceActivitySeededFloor() {
+  constexpr std::uint32_t kRate = 24000;
+  const auto run = [](const std::vector<float>& samples) {
+    VoiceActivity vad({.threshold = 0.5, .silence_duration_ms = 700}, kRate);
+    std::vector<VoiceActivity::Event> events;
+    for (std::size_t at = 0; at < samples.size(); at += 2400) {
+      const auto piece = std::span<const float>(samples).subspan(
+          at, std::min<std::size_t>(2400, samples.size() - at));
+      for (const auto& event : vad.Push(piece))
+        events.push_back(event);
+    }
+    return events;
+  };
+  // The 20 ms frame levels (dBFS) of a spoken question that starts 80 ms in
+  // and has no pause longer than 160 ms ("What's the weather in Lisbon this
+  // weekend?", 3.12 s at 24 kHz). The detector sees only frame energies, so
+  // constant frames of these levels stand in for the audio. Against a floor
+  // learned from the speech itself it split into two short turns.
+  static constexpr std::array kQuestion = {
+      -120.0, -120.0, -120.0, -120.0, -27.5, -20.2, -18.9, -10.8, -11.2, -15.0,
+      -16.1,  -13.0,  -13.5,  -15.9,  -19.2, -23.4, -23.8, -31.2, -35.1, -22.3,
+      -11.3,  -11.9,  -16.2,  -20.1,  -22.5, -21.6, -15.7, -14.7, -14.9, -14.4,
+      -15.4,  -24.0,  -24.0,  -15.7,  -15.2, -15.4, -15.9, -17.9, -23.5, -26.1,
+      -29.0,  -28.5,  -15.2,  -14.6,  -15.4, -16.5, -16.1, -15.5, -15.1, -15.1,
+      -15.0,  -15.0,  -15.2,  -19.6,  -35.2, -30.4, -24.2, -23.5, -26.0, -26.0,
+      -28.6,  -24.8,  -18.6,  -16.5,  -16.6, -17.4, -17.8, -19.6, -24.0, -23.2,
+      -22.0,  -22.6,  -21.2,  -21.8,  -19.3, -19.4, -18.4, -19.0, -18.2, -17.8,
+      -19.1,  -21.5,  -35.2,  -47.5,  -56.5, -39.2, -46.3, -56.1, -62.7, -72.0,
+      -66.3,  -27.6,  -18.3,  -15.1,  -13.9, -14.6, -14.7, -15.3, -14.5, -15.4,
+      -16.5,  -16.4,  -15.0,  -13.6,  -13.9, -16.1, -21.0, -25.7, -27.8, -32.7,
+      -45.4,  -39.3,  -20.8,  -16.3,  -16.2, -18.7, -18.0, -16.2, -16.4, -16.0,
+      -16.8,  -18.1,  -17.4,  -16.9,  -19.3, -27.6, -28.8, -30.5, -37.3, -42.9,
+      -44.1,  -24.4,  -18.0,  -17.7,  -18.1, -20.3, -28.3, -36.8, -38.3, -35.6,
+      -18.9,  -19.2,  -18.4,  -19.7,  -19.7, -18.5, -19.3, -18.7, -17.7, -17.1,
+      -18.3,  -20.3,  -29.1,  -33.2,  -40.0, -58.6};
+  std::vector<float> question;
+  for (const double level : kQuestion)
+    question.insert(question.end(), kRate / 50,
+                    float(std::sqrt(std::pow(10.0, level / 10.0))));
+  question.insert(question.end(), kRate * 3 / 2, 0.0F);
+  auto events = run(question);
+  assert(events.size() == 2 && events[0].start && !events[1].start);
+  assert(events[0].sample == kRate * 80 / 1000);
+  assert(events[1].voiced_ms >= 2500);
+  // Speech after silence is unchanged: it starts with its first voiced frame.
+  const auto tone = [](double seconds, double db) {
+    std::vector<float> out(std::size_t(seconds * kRate));
+    const double amplitude = std::pow(10.0, db / 20.0) * std::sqrt(2.0);
+    for (std::size_t i = 0; i < out.size(); ++i)
+      out[i] = float(amplitude * std::sin(2.0 * 3.14159265358979 * 220.0 *
+                                          double(i) / kRate));
+    return out;
+  };
+  std::vector<float> after(kRate, 0.0F);
+  const auto spoken = tone(1.5, -20.0);
+  after.insert(after.end(), spoken.begin(), spoken.end());
+  after.insert(after.end(), kRate, 0.0F);
+  events = run(after);
+  assert(events.size() == 2 && events[0].start && events[0].sample == kRate);
+  assert(events[1].voiced_ms == 1500);
+  // Steady loud sound from the first frame (a fan, a hum) starts nothing.
+  std::vector<float> fan(kRate * 5);
+  std::uint32_t state = 11;
+  for (auto& sample : fan) {
+    state = state * 1664525U + 1013904223U;
+    sample = (float(state >> 8) / float(1U << 24) - 0.5F) * 0.0346F;
+  }
+  assert(run(fan).empty());
+  // The same fan, with speech from 2 s: one turn, the speech.
+  const auto loud = tone(1.2, -15.0);
+  for (std::size_t i = 0; i < loud.size(); ++i)
+    fan[kRate * 2 + i] += loud[i];
+  events = run(fan);
+  assert(events.size() == 2 && events[0].start &&
+         events[0].sample >= std::uint64_t(kRate) * 2 &&
+         events[0].sample <= std::uint64_t(kRate) * 2 + 480);
+  // Speech that varies from the first frame is a turn from its first frame.
+  std::vector<float> varying;
+  for (int i = 0; i < 15; ++i) {
+    const auto syllable = tone(0.14, -14.0), gap = tone(0.06, -36.0);
+    varying.insert(varying.end(), syllable.begin(), syllable.end());
+    varying.insert(varying.end(), gap.begin(), gap.end());
+  }
+  varying.insert(varying.end(), kRate * 3 / 2, 0.0F);
+  events = run(varying);
+  assert(events.size() == 2 && events[0].start && events[0].sample == 0);
+}
 // Live transcription and spoken conversations of a model that hears and
 // speaks, against fake streams.
 void RealtimeStreams() {
@@ -1866,6 +1955,7 @@ int main() {
   ListeningClientIsNotIdle();
   WebSocketHoldsConnectionSlot();
   VoiceActivityDetects();
+  VoiceActivitySeededFloor();
   std::atomic<int> tts_calls{0}, asr_calls{0};
   std::atomic<bool> entered{false}, cancelled{false};
   auto tts = std::make_shared<TtsService>(TtsServiceOptions{
