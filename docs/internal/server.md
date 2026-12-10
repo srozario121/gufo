@@ -698,10 +698,13 @@ documented by the model's provider (for example the LFM3-Audio extension).
 `serve asr --realtime-event-log-dir DIR` logs each conversation's wire events
 (`RealtimeEventLog`, from the host in `voice_websocket.cpp`, so every
 `VoiceConversation` backend is covered; transcription sessions are not
-logged). The directory must exist. The file is `<request id>.jsonl.part`
-(mode 0644) while the session runs and is renamed to `<request id>.jsonl` when
-it ends, so readers of `*.jsonl` see only complete logs; an existing log is
-never replaced (the new one stays `.part`). Each line is
+logged). The directory must exist. The file is `<log id>.jsonl.part` (mode
+0644) while the session runs and is renamed to `<log id>.jsonl` when it ends,
+so readers of `*.jsonl` see only complete logs. The log ID is
+`<open>-<request id>`, with `<open>` the first line's `ts_us`: request IDs
+(`r1`, `r2`, ...) restart with each process, so logs left by an earlier one
+neither block nor are replaced by a new session's (a taken name moves on by a
+microsecond). Each line is
 `{"v":1,"ts_us":<Unix microseconds>,"dir":"in"|"out"|"meta","event":{...}}`.
 An `in` line is timed on receipt, before the event is classified; an `out`
 line before it is sent, and `out` lines are in send order. Events are logged
@@ -710,14 +713,17 @@ reduced to its decoded size: `input_audio_buffer.append` carries
 `audio_bytes` instead of `audio`, and `response.output_audio.delta` carries
 `delta_bytes` instead of `delta`; a client message that is not a JSON object
 is logged as `{"unparsed_bytes":N}`. The first line is the `meta` event
-`log.opened` (`request_id`, `model`, the upgrade request's `user_agent` and
-`peer`), the last `log.closed`, or `log.truncated` (with `max_bytes`) when the
+`log.opened` (`log_id`, which readers key sessions on, `request_id`, `model`,
+the upgrade request's `user_agent` and `peer`), the last `log.closed`, or `log.truncated` (with `max_bytes`) when the
 log would pass `--realtime-event-log-max-mib` (default 64); nothing is logged
 after it. A log that cannot be created or written is turned off for that
 session with one warning, and the conversation goes on.
 `tests/serving/audio/data/realtime_event_log_session.jsonl` is the log of a
 scripted session with fake models (a spoken turn, a tool call, a typed turn
-whose reply is cancelled and truncated), checked by `voice_chain_test`.
+whose reply the client cancels and truncates, and a server turn detection
+barge-in: `input_audio_buffer.speech_started` while a reply plays, the reply
+cancelled, the new turn answered, then the client's truncate), checked by
+`voice_chain_test`.
 
 `POST /v1/systemone` (`gufo serve decision`) answers one JSON decision
 request with the loaded model; a `model` field, when present, must name it.

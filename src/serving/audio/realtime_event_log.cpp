@@ -70,10 +70,29 @@ std::unique_ptr<RealtimeEventLog> RealtimeEventLog::Open(
                             "is not a file name");
     return nullptr;
   }
-  auto final_path = options.dir / (id + ".jsonl");
-  auto part = options.dir / (id + ".jsonl.part");
-  const int fd = ::open(part.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-                        S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+  // Named <open time>-<request id>: request IDs repeat across processes,
+  // and a log from an earlier one must not block or be replaced by this one.
+  std::int64_t opened_us = UnixMicros();
+  std::string log_id;
+  std::filesystem::path part;
+  int fd = -1;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    log_id = std::to_string(opened_us) + "-" + id;
+    part = options.dir / (log_id + ".jsonl.part");
+    fd = ::open(part.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+    if (fd >= 0 &&
+        ::access((options.dir / (log_id + ".jsonl")).c_str(), F_OK) == 0) {
+      // A complete log of this name exists: not this one's name either.
+      ::close(fd);
+      (void)::unlink(part.c_str());
+      fd = -1;
+      errno = EEXIST;
+    }
+    if (fd >= 0 || errno != EEXIST)
+      break;
+    ++opened_us;  // taken in this microsecond: the next one
+  }
   if (fd < 0) {
     Logger::Warn("asr", "request=" + id +
                             " event=realtime_event_log_off path=" +
@@ -82,16 +101,19 @@ std::unique_ptr<RealtimeEventLog> RealtimeEventLog::Open(
   }
   // The mode does not depend on the process umask.
   (void)::fchmod(fd, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+  auto final_path = options.dir / (log_id + ".jsonl");
   std::unique_ptr<RealtimeEventLog> log(new RealtimeEventLog(
       fd, std::move(part), std::move(final_path), options.max_bytes));
   auto opened = json::Value::object();
   opened["type"] = "log.opened";
+  opened["log_id"] = log_id;
   opened["request_id"] = session.request_id;
   opened["model"] = session.model;
   opened["user_agent"] = session.user_agent;
   opened["peer"] = session.peer;
   const std::lock_guard lock(log->mutex_);
-  if (!log->WriteLine("meta", opened.dump()))
+  // The line's time is the one in the file name.
+  if (!log->WriteLine("meta", opened.dump(), opened_us))
     return nullptr;
   return log;
 }
@@ -183,8 +205,10 @@ void RealtimeEventLog::Close() noexcept {
   (void)::unlink(part_.c_str());
 }
 
-bool RealtimeEventLog::WriteLine(std::string_view dir, std::string_view event) {
-  std::string line = "{\"v\":1,\"ts_us\":" + std::to_string(UnixMicros()) +
+bool RealtimeEventLog::WriteLine(std::string_view dir, std::string_view event,
+                                 std::int64_t ts_us) {
+  std::string line = "{\"v\":1,\"ts_us\":" +
+                     std::to_string(ts_us != 0 ? ts_us : UnixMicros()) +
                      ",\"dir\":\"" + std::string(dir) + "\",\"event\":";
   line += event;
   line += "}\n";

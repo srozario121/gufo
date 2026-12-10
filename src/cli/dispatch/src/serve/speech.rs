@@ -205,8 +205,8 @@ speaker)",
                     b"",
                     b"--realtime-event-log-dir",
                     b"DIR",
-                    b"Log each /v1/realtime conversation's events as JSON lines to <request id>.jsonl \
-in this existing directory (audio as sizes only)",
+                    b"Log each /v1/realtime conversation's events as JSON lines to \
+<open time>-<request id>.jsonl in this existing directory (audio as sizes only)",
                     b"Event log",
                     Kind::Bytes,
                 ),

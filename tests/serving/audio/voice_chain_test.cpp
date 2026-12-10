@@ -1845,9 +1845,10 @@ void SpeechRoutesShareTheChainTts() {
 
 // The realtime event log (--realtime-event-log-dir) of a scripted session
 // through /v1/realtime: a spoken turn answered by a tool call and its
-// output, then a typed turn whose spoken reply the user interrupts
-// (response.cancel) and truncates. The log holds every client and server
-// event in order with audio reduced to sizes, between log.opened and
+// output, a typed turn whose spoken reply the user interrupts
+// (response.cancel) and truncates, and with server turn detection a reply
+// interrupted by the user's speech, then truncated. The log holds every client
+// and server event in order with audio reduced to sizes, between log.opened and
 // log.closed. The session's log is kept as
 // tests/serving/audio/data/realtime_event_log_session.jsonl (regenerated with
 // GUFO_WRITE_EVENT_LOG_FIXTURE=<path>); it is checked against the same
@@ -2006,6 +2007,7 @@ void RealtimeEventLogScriptedSession() {
   std::vector<json::Value> received;
   std::vector<std::string> sent;
   std::string appended_base64;
+  std::vector<std::size_t> appended;
   {
     LoggedVoiceServer voice(
         {{kSseHead, HexChunk(Chunk(call) + Finish("tool_calls")), "0\r\n\r\n"},
@@ -2014,7 +2016,12 @@ void RealtimeEventLogScriptedSession() {
          // A story the user interrupts after two sentences.
          {kSseHead, HexChunk(Content("First one. Second one here. ")),
           "@sleep 1500", HexChunk(Content("Third one.") + Finish()),
-          "0\r\n\r\n"}},
+          "0\r\n\r\n"},
+         // The same, interrupted by the user's speech; then the answer to it.
+         {kSseHead, HexChunk(Content("First one. Second one here. ")),
+          "@sleep 1500", HexChunk(Content("Third one.") + Finish()),
+          "0\r\n\r\n"},
+         {kSseHead, HexChunk(Content("Ok.") + Finish()), "0\r\n\r\n"}},
         {.dir = dir});
     RealtimeClient client(voice.server->port(), "voice-test-client/1.0");
     CHECK(client.ok());
@@ -2038,6 +2045,7 @@ void RealtimeEventLogScriptedSession() {
     auto append = json::Value::object();
     append["type"] = "input_audio_buffer.append";
     append["audio"] = appended_base64;
+    appended.push_back(pcm.size());
     send(append.dump());
     send(R"({"type":"input_audio_buffer.commit"})");
     CHECK(client.WaitFor("input_audio_buffer.committed", &event, &received));
@@ -2077,9 +2085,49 @@ void RealtimeEventLogScriptedSession() {
     send(R"({"type":"conversation.item.truncate","item_id":")" + story +
          R"(","content_index":0,"audio_end_ms":20})");
     CHECK(client.WaitFor("conversation.item.truncated", &event, &received));
+
+    // A barge-in by server turn detection: the user speaks while a reply
+    // plays, the server cancels it and answers the new turn, and the client
+    // then truncates the interrupted reply.
+    send(R"({"type":"session.update","session":{"type":"realtime","audio":)"
+         R"({"input":{"turn_detection":{"type":"server_vad",)"
+         R"("silence_duration_ms":200}}}}})");
+    CHECK(client.WaitFor("session.updated", &event, &received));
+    const auto speak = [&](std::size_t ms, bool loud) {
+      std::string pcm(24 * ms * 2, '\0');
+      for (std::size_t i = 0; loud && i < pcm.size(); i += 2)
+        pcm[i + 1] = static_cast<char>(i % 200 < 100 ? 0x20 : 0xE0);
+      auto chunk = json::Value::object();
+      chunk["type"] = "input_audio_buffer.append";
+      chunk["audio"] = EncodeAudioBase64(pcm);
+      appended.push_back(pcm.size());
+      send(chunk.dump());
+    };
+    speak(400, false);
+    speak(600, true);
+    speak(400, false);
+    CHECK(
+        client.WaitFor("input_audio_buffer.speech_started", &event, &received));
+    CHECK(client.WaitFor("response.output_item.added", &event, &received));
+    const auto playing = event.find("item")->member_str("id");
+    for (int i = 0; i < 4; ++i)
+      CHECK(client.WaitFor("response.output_audio.delta", &event, &received));
+    // The user is still speaking when the reply stops: the silence that
+    // ends the turn follows the cancellation, as it would in real time.
+    speak(400, true);
+    CHECK(
+        client.WaitFor("input_audio_buffer.speech_started", &event, &received));
+    CHECK(client.WaitFor("response.done", &event, &received));
+    CHECK(event.find("response")->member_str("status") == "cancelled");
+    speak(400, false);
+    CHECK(client.WaitFor("response.done", &event, &received));
+    CHECK(event.find("response")->member_str("status") == "completed");
+    send(R"({"type":"conversation.item.truncate","item_id":")" + playing +
+         R"(","content_index":0,"audio_end_ms":20})");
+    CHECK(client.WaitFor("conversation.item.truncated", &event, &received));
   }
 
-  // One complete log, published under the request ID.
+  // One complete log, published under its log ID.
   const auto files = Files(dir);
   CHECK(files.size() == 1 && files[0].extension() == ".jsonl");
   struct stat info{};
@@ -2087,7 +2135,10 @@ void RealtimeEventLogScriptedSession() {
   const auto lines = ReadEventLog(files[0]);
   CheckEventLogContract(lines);
   const auto& opened = lines.front().event;
-  CHECK(opened.member_str("request_id") == files[0].stem().string());
+  CHECK(opened.member_str("log_id") == files[0].stem().string());
+  CHECK(opened.member_str("log_id") == std::to_string(lines.front().ts_us) +
+                                           "-" +
+                                           opened.member_str("request_id"));
   CHECK(opened.member_str("model") == "voice");
   CHECK(opened.member_str("user_agent") == "voice-test-client/1.0");
   CHECK(opened.member_str("peer") == "127.0.0.1");
@@ -2118,9 +2169,26 @@ void RealtimeEventLogScriptedSession() {
     }
   }
   CHECK(deltas >= 4 && delta_bytes > 0);
+  std::vector<std::size_t> logged_audio;
   for (const auto& line : lines)
     if (line.event.member_str("type") == "input_audio_buffer.append")
-      CHECK(line.event.find("audio_bytes")->as_size(0) == 24000 * 2);
+      logged_audio.push_back(line.event.find("audio_bytes")->as_size(0));
+  CHECK(logged_audio == appended);
+  // The server heard the user while a reply played: the next response.done
+  // after the last speech_started is the cancelled reply.
+  std::size_t started = lines.size();
+  for (std::size_t i = 0; i < lines.size(); ++i)
+    if (lines[i].event.member_str("type") ==
+        "input_audio_buffer.speech_started")
+      started = i;
+  CHECK(started < lines.size());
+  std::size_t done = started;
+  while (done < lines.size() &&
+         lines[done].event.member_str("type") != "response.done")
+    ++done;
+  CHECK(done < lines.size() &&
+        lines[done].event.find("response")->member_str("status") ==
+            "cancelled");
   // No audio anywhere in the file.
   std::ifstream raw(files[0], std::ios::binary);
   const std::string text((std::istreambuf_iterator<char>(raw)),
@@ -2154,6 +2222,8 @@ void RealtimeEventLogFixture() {
     CHECK(std::find(in.begin(), in.end(), type) != in.end());
   for (const char* type :
        {"session.created", "input_audio_buffer.committed",
+        "input_audio_buffer.speech_started",
+        "input_audio_buffer.speech_stopped",
         "conversation.item.input_audio_transcription.completed",
         "response.function_call_arguments.done", "response.output_audio.delta",
         "response.done", "conversation.item.truncated"})
@@ -2195,34 +2265,69 @@ void RealtimeEventLogSink() {
   const auto dir = FreshDirectory("eventlog_sink");
   const RealtimeEventLog::Session session{
       .request_id = "r7", .model = "m", .user_agent = "ua", .peer = "p"};
+  // Logs of an earlier process with the same request ID, complete and
+  // unfinished, in this naming and in a plain one.
+  const std::set<std::string> stale{"r7.jsonl", "r7.jsonl.part", "1-r7.jsonl",
+                                    "1-r7.jsonl.part"};
+  for (const auto& name : stale)
+    std::ofstream(dir / name) << "stale\n";
+  const auto fresh = [&] {
+    std::vector<std::string> names;
+    for (const auto& file : Files(dir))
+      if (!stale.contains(file.filename().string()))
+        names.push_back(file.filename().string());
+    std::sort(names.begin(), names.end());
+    return names;
+  };
   {
     auto log = RealtimeEventLog::Open({.dir = dir, .max_bytes = 1024}, session);
     CHECK(log != nullptr);
-    CHECK(std::filesystem::exists(dir / "r7.jsonl.part") &&
-          !std::filesystem::exists(dir / "r7.jsonl"));
+    const auto names = fresh();
+    CHECK(names.size() == 1 && names[0].ends_with("-r7.jsonl.part"));
     for (int i = 0; i < 50; ++i)
       log->Record(RealtimeEventLog::Direction::kOut,
                   R"({"type":"response.output_text.delta","delta":"word "})");
     log->Close();
     log->Record(RealtimeEventLog::Direction::kIn, R"({"type":"late"})");
   }
-  CHECK(!std::filesystem::exists(dir / "r7.jsonl.part"));
-  const auto lines = ReadEventLog(dir / "r7.jsonl");
+  auto names = fresh();
+  CHECK(names.size() == 1 && names[0].ends_with("-r7.jsonl"));
+  const auto first = dir / names[0];
+  const auto lines = ReadEventLog(first);
   CheckEventLogContract(lines);
+  // The log ID names the file: the first line's time and the request ID.
+  const auto log_id = lines.front().event.member_str("log_id");
+  CHECK(log_id + ".jsonl" == names[0]);
+  CHECK(log_id == std::to_string(lines.front().ts_us) + "-r7");
   CHECK(lines.back().event.member_str("type") == "log.truncated");
   CHECK(lines.size() > 3 && lines.size() < 50);
-  CHECK(std::filesystem::file_size(dir / "r7.jsonl") <= 1024 + 128);
+  CHECK(std::filesystem::file_size(first) <= 1024 + 128);
   for (const auto& line : lines)
     CHECK(line.event.member_str("type") != "late");
-  // The same request ID again: the existing log stays, the new one is kept
-  // as .part.
+  // A second session with the same request ID logs beside the first.
   {
     auto log = RealtimeEventLog::Open({.dir = dir}, session);
     CHECK(log != nullptr);
+    log->Record(RealtimeEventLog::Direction::kIn,
+                R"({"type":"response.create"})");
   }
-  CHECK(ReadEventLog(dir / "r7.jsonl").back().event.member_str("type") ==
-        "log.truncated");
-  CHECK(std::filesystem::exists(dir / "r7.jsonl.part"));
+  names = fresh();
+  CHECK(names.size() == 2 && names[0].ends_with("-r7.jsonl") &&
+        names[1].ends_with("-r7.jsonl"));
+  const auto second =
+      dir / (names[0] == first.filename() ? names[1] : names[0]);
+  const auto again = ReadEventLog(second);
+  CheckEventLogContract(again);
+  CHECK(again.size() == 3 &&
+        again.back().event.member_str("type") == "log.closed");
+  CHECK(again.front().event.member_str("log_id") != log_id);
+  // Neither the first log nor the earlier process's files changed.
+  CHECK(ReadEventLog(first).size() == lines.size());
+  for (const auto& name : stale) {
+    std::ifstream in(dir / name);
+    std::string text;
+    CHECK(std::getline(in, text) && text == "stale");
+  }
   // Reduction: audio to sizes, anything else as sent on one line.
   const auto append = json::parse(RealtimeEventLog::Reduce(
       R"({"type":"input_audio_buffer.append","audio":"AAAAAA==","event_id":"e"})"));

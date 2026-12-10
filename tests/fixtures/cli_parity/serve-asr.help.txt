@@ -18,7 +18,7 @@ Voice chain:
       --voice-chain-voice <NAME>  Speaker of the --voice-chain-tts model (default: vivian, or its first speaker)
 
 Event log:
-      --realtime-event-log-dir <DIR>    Log each /v1/realtime conversation's events as JSON lines to <request id>.jsonl in this existing directory (audio as sizes only)
+      --realtime-event-log-dir <DIR>    Log each /v1/realtime conversation's events as JSON lines to <open time>-<request id>.jsonl in this existing directory (audio as sizes only)
       --realtime-event-log-max-mib <N>  Size cap of one event log in MiB; a longer log ends with log.truncated (default: 64)
 
 Server:

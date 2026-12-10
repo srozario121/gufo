@@ -19,15 +19,18 @@ struct RealtimeEventLogOptions {
 };
 
 /// The wire events of one realtime conversation as JSON lines, for offline
-/// inspection and tracing. The file is <dir>/<request_id>.jsonl.part while
-/// the session runs and is renamed to <request_id>.jsonl when it closes, so a
-/// reader of *.jsonl sees only complete logs. Each line is
+/// inspection and tracing. The file is <dir>/<log_id>.jsonl.part while the
+/// session runs and is renamed to <log_id>.jsonl when it closes, so a reader
+/// of *.jsonl sees only complete logs; log_id is "<open>-<request_id>", with
+/// <open> the first line's ts_us, since request IDs repeat across processes.
+/// Each line is
 ///   {"v":1,"ts_us":<unix microseconds>,"dir":"in"|"out"|"meta","event":{...}}
 /// where "in" and "out" carry the client's and the server's events as sent,
 /// except that audio is reduced to its size: input_audio_buffer.append's
 /// "audio" becomes "audio_bytes" and response.output_audio.delta's "delta"
 /// becomes "delta_bytes" (decoded bytes). The first line is the meta event
-/// log.opened and the last is log.closed, or log.truncated when the size cap
+/// log.opened (log_id, request_id, model, user_agent, peer) and the last is
+/// log.closed, or log.truncated when the size cap
 /// was reached. A failed write turns the log off for the session with one
 /// warning; it never affects the conversation. Thread-safe.
 class RealtimeEventLog {
@@ -63,7 +66,9 @@ public:
 private:
   RealtimeEventLog(int fd, std::filesystem::path part,
                    std::filesystem::path final_path, std::uint64_t max_bytes);
-  bool WriteLine(std::string_view dir, std::string_view event);
+  // ts_us 0: now.
+  bool WriteLine(std::string_view dir, std::string_view event,
+                 std::int64_t ts_us = 0);
   void Disable(const char* why) noexcept;
   void Warn(const char* event, const char* why) noexcept;
 
