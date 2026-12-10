@@ -34,9 +34,12 @@ constexpr std::uint32_t kRate = 24000;
 // Queued client events while a reply runs: one minute of 24 kHz PCM16 in
 // base64, plus framing.
 constexpr std::size_t kQueueBytes = 8U << 20;
-// Transcript tokens of a user turn (at most two minutes of speech); models
-// that transcribe in windows may apply it to each window.
-constexpr std::size_t kTranscriptTokens = 1024;
+// Transcript tokens of a user turn, per window for models that transcribe
+// in windows, as the other transcription routes ask. They must leave room
+// below the ASR context (1024 tokens for Qwen3-ASR) for the prompt and the
+// audio window: the runtime refuses max_new_tokens >= context - prompt, and
+// what remains after both sizes the audio windows.
+constexpr std::size_t kTranscriptTokens = 256;
 
 std::string_view View(const std::uint8_t* data, std::size_t len) noexcept {
   return len == 0 ? std::string_view{}

@@ -1943,20 +1943,24 @@ struct LoggedVoiceServer {
   std::shared_ptr<AsrService> asr;
   std::unique_ptr<HttpServer> server;
   std::jthread worker;
+  // `runner` is the ASR model; by default it hears one fixed sentence.
   LoggedVoiceServer(std::vector<std::vector<std::string>> responses,
-                    const RealtimeEventLogOptions& log)
+                    const RealtimeEventLogOptions& log,
+                    AsrServiceOptions::Runner runner = {})
       : chat(std::move(responses)) {
     auto holder = std::make_shared<AsrService*>(nullptr);
+    if (!runner)
+      runner = [](const gufo::ext::TranscriptionRequest&,
+                  const gufo::ext::CancellationCheck&,
+                  gufo::ext::TranscriptionResult* out, std::string*) {
+        out->text = "what is the weather in Rome";
+        out->chunks = 1;
+        return true;
+      };
     asr = std::make_shared<AsrService>(AsrServiceOptions{
         .validate_model = false,
         .model_id = "voice",
-        .runner =
-            [](const gufo::ext::TranscriptionRequest&, const auto&,
-               gufo::ext::TranscriptionResult* out, std::string*) {
-              out->text = "what is the weather in Rome";
-              out->chunks = 1;
-              return true;
-            },
+        .runner = std::move(runner),
         .voice =
             [holder, synth = synth, url = chat.url()](std::uint32_t rate,
                                                       std::string* error) {
@@ -2259,6 +2263,73 @@ void RealtimeEventLogOffAndUnwritable() {
   std::filesystem::remove_all(dir);
 }
 
+// A realtime turn's transcript request fits the ASR model's context. The
+// fake runner refuses as Qwen3-ASR's does: its 1024-token context must hold
+// the prompt (64 tokens here), the transcript tokens asked for, and an audio
+// window of at least 128 tokens; a request that leaves less fails the turn
+// (conversation.item.input_audio_transcription.failed). The transcribed
+// turn is then answered.
+void RealtimeTurnTranscriptFitsAsrContext() {
+  constexpr std::size_t kContext = 1024, kPrompt = 64, kMinAudio = 128;
+  std::mutex mutex;
+  std::vector<std::size_t> asked;
+  LoggedVoiceServer voice(
+      {{kSseHead, HexChunk(Content("Fine.") + Finish()), "0\r\n\r\n"}}, {},
+      [&](const gufo::ext::TranscriptionRequest& request,
+          const gufo::ext::CancellationCheck&,
+          gufo::ext::TranscriptionResult* out, std::string* error) {
+        {
+          const std::lock_guard lock(mutex);
+          asked.push_back(request.max_new_tokens);
+        }
+        if (request.max_new_tokens + kPrompt + kMinAudio > kContext) {
+          *error = "Qwen3-ASR context and output exceed capacity";
+          return false;
+        }
+        out->text = "turn on the lights";
+        out->chunks = 1;
+        return true;
+      });
+  RealtimeClient client(voice.server->port());
+  CHECK(client.ok());
+  std::vector<json::Value> seen;
+  json::Value event;
+  CHECK(client.WaitFor("session.created", &event, &seen));
+  CHECK(client.Text(
+      R"({"type":"session.update","session":{"type":"realtime",)"
+      R"("audio":{"input":{"transcription":{"model":"voice"}}}}})"));
+  CHECK(client.WaitFor("session.updated", &event, &seen));
+  std::string pcm(24000 * 2, '\0');
+  for (std::size_t i = 0; i < pcm.size(); i += 2)
+    pcm[i + 1] = static_cast<char>(i % 200 < 100 ? 0x20 : 0xE0);
+  auto append = json::Value::object();
+  append["type"] = "input_audio_buffer.append";
+  append["audio"] = EncodeAudioBase64(pcm);
+  CHECK(client.Text(append.dump()));
+  CHECK(client.Text(R"({"type":"input_audio_buffer.commit"})"));
+  // The turn's transcript, or its failure.
+  std::string outcome;
+  while (outcome.empty() && client.Next(&event)) {
+    const auto type = event.member_str("type");
+    if (type == "conversation.item.input_audio_transcription.completed" ||
+        type == "conversation.item.input_audio_transcription.failed")
+      outcome = type;
+  }
+  if (outcome != "conversation.item.input_audio_transcription.completed")
+    std::fprintf(stderr, "voice_chain_test: turn transcription: %s\n",
+                 event.dump().c_str());
+  CHECK(outcome == "conversation.item.input_audio_transcription.completed");
+  CHECK(event.member_str("transcript") == "turn on the lights");
+  // The turn is answered.
+  CHECK(client.Text(R"({"type":"response.create"})"));
+  CHECK(client.WaitFor("response.done", &event, &seen));
+  CHECK(event.find("response")->member_str("status") == "completed");
+  const std::lock_guard lock(mutex);
+  CHECK(!asked.empty());
+  for (const auto tokens : asked)
+    CHECK(tokens > 0 && tokens + kPrompt + kMinAudio <= kContext);
+}
+
 // The sink alone: the cap ends a log with log.truncated, a log is .part
 // until closed, and a closed log never replaces an existing one.
 void RealtimeEventLogSink() {
@@ -2366,6 +2437,12 @@ int main(int argc, char** argv) {
     std::puts("voice_chain_test: eventlog ok");
     return 0;
   }
+  // "transcribe": only the realtime turn transcription case.
+  if (argc > 1 && std::string_view(argv[1]) == "transcribe") {
+    RealtimeTurnTranscriptFitsAsrContext();
+    std::puts("voice_chain_test: transcribe ok");
+    return 0;
+  }
   // "speech": only the speech-route case (its mutants must fail it).
   if (argc > 1 && std::string_view(argv[1]) == "speech") {
     SpeechRoutesShareTheChainTts();
@@ -2395,6 +2472,7 @@ int main(int argc, char** argv) {
   RealtimeEventLogOffAndUnwritable();
   RealtimeEventLogScriptedSession();
   RealtimeEventLogFixture();
+  RealtimeTurnTranscriptFitsAsrContext();
   std::puts("voice_chain_test: ok");
   return 0;
 }
