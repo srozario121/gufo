@@ -32,6 +32,10 @@ pub struct GufoCliServeSpeech {
     pub voice_chain_model: GufoCliBytes,
     pub voice_chain_tts: GufoCliBytes,
     pub voice_chain_voice: GufoCliBytes,
+    /// `asr` only: `--realtime-event-log-dir` (empty when not given) and
+    /// `--realtime-event-log-max-mib` (default 64).
+    pub realtime_event_log_dir: GufoCliBytes,
+    pub realtime_event_log_max_mib: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,6 +52,8 @@ pub(crate) struct Config {
     pub voice_chain_model: Vec<u8>,
     pub voice_chain_tts: Vec<u8>,
     pub voice_chain_voice: Vec<u8>,
+    pub realtime_event_log_dir: Vec<u8>,
+    pub realtime_event_log_max_mib: u64,
 }
 
 /// The arrays a `GufoCliServeSpeech` points into.
@@ -84,6 +90,8 @@ impl Config {
             voice_chain_model: GufoCliBytes::new(&self.voice_chain_model),
             voice_chain_tts: GufoCliBytes::new(&self.voice_chain_tts),
             voice_chain_voice: GufoCliBytes::new(&self.voice_chain_voice),
+            realtime_event_log_dir: GufoCliBytes::new(&self.realtime_event_log_dir),
+            realtime_event_log_max_mib: self.realtime_event_log_max_mib,
         };
         (config, ffi)
     }
@@ -101,6 +109,8 @@ pub(crate) struct Options {
     voice_text: Option<usize>,
     /// `asr` only: the voice chain's LLM URL, model ID, TTS model and voice.
     chain: Option<[usize; 4]>,
+    /// `asr` only: the realtime event log's directory and size cap.
+    event_log: Option<[usize; 2]>,
 }
 
 impl Command for Options {
@@ -188,6 +198,29 @@ speaker)",
                 ),
             ]);
         }
+        let mut event_log = None;
+        if !tts {
+            event_log = Some([
+                parser.add(
+                    b"",
+                    b"--realtime-event-log-dir",
+                    b"DIR",
+                    b"Log each /v1/realtime conversation's events as JSON lines to <request id>.jsonl \
+in this existing directory (audio as sizes only)",
+                    b"Event log",
+                    Kind::Bytes,
+                ),
+                parser.add(
+                    b"",
+                    b"--realtime-event-log-max-mib",
+                    b"N",
+                    b"Size cap of one event log in MiB; a longer log ends with log.truncated \
+(default: 64)",
+                    b"Event log",
+                    Kind::Unsigned,
+                ),
+            ]);
+        }
         if tts {
             voice = Some(parser.add(
                 b"",
@@ -226,6 +259,7 @@ to a .txt sidecar beside the WAV (repeatable)",
             voice_language,
             voice_text,
             chain,
+            event_log,
         }
     }
     fn parser(&mut self) -> &mut Parser {
@@ -297,6 +331,10 @@ pub(crate) fn parse(
             config.voice_chain_model = parsed.bytes(model).unwrap_or_default();
             config.voice_chain_tts = parsed.bytes(tts_dir).unwrap_or_default();
             config.voice_chain_voice = parsed.bytes(voice).unwrap_or_default();
+        }
+        if let Some([dir, max_mib]) = options.event_log {
+            config.realtime_event_log_dir = parsed.bytes(dir).unwrap_or_default();
+            config.realtime_event_log_max_mib = parsed.unsigned(max_mib).unwrap_or(64);
         }
         (server, tokens, config)
     }))

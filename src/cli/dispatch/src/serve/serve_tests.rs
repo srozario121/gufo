@@ -120,6 +120,23 @@ fn modality_defaults_set_by_the_command_line() {
     assert_eq!(config.voice_chain_tts, b"/models/tts");
     assert_eq!(config.voice_chain_voice, b"ryan");
     assert!(speech::parse(b"tts", &args(&["--voice-chain-llm", "x"]), &[], &float).is_err());
+    // The realtime event log: asr only, off with the default cap unless given.
+    let (_, _, config) = speech::parse(b"asr", &args(&[]), &[], &float).unwrap().unwrap();
+    assert!(config.realtime_event_log_dir.is_empty());
+    assert_eq!(config.realtime_event_log_max_mib, 64);
+    let (_, _, config) = speech::parse(
+        b"asr",
+        &args(&["--realtime-event-log-dir", "/run/events", "--realtime-event-log-max-mib=8"]),
+        &[],
+        &float,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(config.realtime_event_log_dir, b"/run/events");
+    assert_eq!(config.realtime_event_log_max_mib, 8);
+    assert!(
+        speech::parse(b"tts", &args(&["--realtime-event-log-dir", "/x"]), &[], &float).is_err()
+    );
     assert!(video::parse(&args(&["--help"]), &float).unwrap().is_none());
 }
 

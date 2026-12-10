@@ -165,6 +165,8 @@ server::SpeechServeConfig SpeechOf(const GufoCliServeSpeech& options) {
   speech.voice_chain_model = Native(options.voice_chain_model);
   speech.voice_chain_tts = PathOf(options.voice_chain_tts);
   speech.voice_chain_voice = Native(options.voice_chain_voice);
+  speech.realtime_event_log_dir = PathOf(options.realtime_event_log_dir);
+  speech.realtime_event_log_max_mib = options.realtime_event_log_max_mib;
   return speech;
 }
 

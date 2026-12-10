@@ -305,6 +305,10 @@ typedef struct GufoCliServeSpeech {
   GufoCliBytes voice_chain_model;
   GufoCliBytes voice_chain_tts;
   GufoCliBytes voice_chain_voice;
+  /* `asr` only: --realtime-event-log-dir (empty when not given) and
+     --realtime-event-log-max-mib (default 64). */
+  GufoCliBytes realtime_event_log_dir;
+  uint64_t realtime_event_log_max_mib;
 } GufoCliServeSpeech;
 
 typedef struct GufoCliServeEmbedding {

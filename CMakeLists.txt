@@ -589,6 +589,7 @@ add_library(gufo_http STATIC
   src/serving/api/websocket_upgrade.cpp
   src/protocol/websocket/cpp/websocket.cpp
   src/serving/audio/asr_websocket.cpp
+  src/serving/audio/realtime_event_log.cpp
   src/serving/audio/voice_websocket.cpp
   src/serving/audio/voice_chain.cpp
   src/serving/audio/voice_page.cpp
@@ -1318,7 +1319,9 @@ endfunction()
   # The voice delegate's re-entry vectors, copied byte for byte from their
   # specification and pinned by sha256 in the test.
   target_compile_definitions(voice_chain_test PRIVATE
-    VOICE_REENTRY_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/tests/serving/audio/data/voice_reentry_vectors.json")
+    VOICE_REENTRY_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/tests/serving/audio/data/voice_reentry_vectors.json"
+    # A realtime event log written by the scripted session of fakes.
+    REALTIME_EVENT_LOG_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/serving/audio/data/realtime_event_log_session.jsonl")
   add_test(NAME voice_chain_test COMMAND voice_chain_test)
   set_tests_properties(voice_chain_test PROPERTIES
     LABELS "cpu;server;audio" TIMEOUT 60)

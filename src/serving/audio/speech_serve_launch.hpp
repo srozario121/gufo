@@ -4,6 +4,7 @@
 // `gufo serve` for the speech modality: its configuration and launcher,
 // run by `RunServer` (src/serving/launch/serve_launch.hpp).
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -34,6 +35,10 @@ struct SpeechServeConfig {
   std::string voice_chain_model;
   std::filesystem::path voice_chain_tts;
   std::string voice_chain_voice;
+  /// `serve asr` only: each spoken conversation's wire events as JSON lines
+  /// in this directory (RealtimeEventLog); empty when off.
+  std::filesystem::path realtime_event_log_dir;
+  std::uint64_t realtime_event_log_max_mib{64};
 };
 
 class ServeLaunchContext;

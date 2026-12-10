@@ -288,4 +288,8 @@ std::unique_ptr<VoiceConversation> AsrService::CreateVoiceConversation(
                                                     impl_->metrics);
 }
 
+const RealtimeEventLogOptions& AsrService::realtime_event_log() const noexcept {
+  return impl_->options.realtime_event_log;
+}
+
 }  // namespace gufo::server

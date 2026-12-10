@@ -25,6 +25,7 @@
 #include "src/serving/audio/audio_buffer.hpp"
 #include "src/serving/audio/audio_stream.hpp"
 #include "src/serving/audio/audio_websocket.hpp"
+#include "src/serving/audio/realtime_event_log.hpp"
 #include "src/serving/audio/voice_activity.hpp"
 
 namespace gufo::server {
@@ -69,11 +70,26 @@ VoiceConversation::Settings FromCSettings(
   return settings;
 }
 
+// Where server events go: the socket, and the session's event log when
+// --realtime-event-log-dir is set.
+struct Outlet {
+  Outlet(WebSocket& to, RealtimeEventLog* event_log)
+      : socket(to), log(event_log) {}
+  WebSocket& socket;
+  RealtimeEventLog* log;
+  // With a log, events are logged in the order they are sent.
+  std::mutex order;
+};
+
 bool SendOnSocket(void* ctx, const std::uint8_t* data,
                   std::size_t len) noexcept {
-  auto* socket = static_cast<WebSocket*>(ctx);
+  auto* outlet = static_cast<Outlet*>(ctx);
   try {
-    return socket->SendText(View(data, len));
+    if (outlet->log == nullptr)
+      return outlet->socket.SendText(View(data, len));
+    const std::lock_guard lock(outlet->order);
+    outlet->log->Record(RealtimeEventLog::Direction::kOut, View(data, len));
+    return outlet->socket.SendText(View(data, len));
   } catch (...) {
     return false;
   }
@@ -97,8 +113,11 @@ void SetError(GufoRealtimeVoiceErrorSetFn set_error, void* error_ctx,
 class Session {
 public:
   Session(WebSocket& socket, AsrService& service, std::string id,
-          std::unique_ptr<VoiceConversation> conversation)
+          std::unique_ptr<VoiceConversation> conversation,
+          RealtimeEventLog* log)
       : socket_(socket),
+        log_(log),
+        outlet_{socket, log},
         service_(service),
         id_(std::move(id)),
         conversation_(std::move(conversation)),
@@ -115,7 +134,7 @@ public:
       return;
     std::thread worker([this] { Work(); });
     if (gufo_realtime_voice_session_created(protocol_.get(), &SendOnSocket,
-                                            &socket_) ==
+                                            &outlet_) ==
         GUFO_REALTIME_VOICE_OK) {
       Read();
     }
@@ -146,13 +165,16 @@ private:
     return gufo_realtime_voice_error(protocol_.get(), msg_b.data, msg_b.len,
                                      ev_b.data, ev_b.len, code_b.data,
                                      code_b.len, &SendOnSocket,
-                                     &socket_) == GUFO_REALTIME_VOICE_OK;
+                                     &outlet_) == GUFO_REALTIME_VOICE_OK;
   }
 
   // Reader: everything but response.cancel goes to the worker in order.
   void Read() {
     std::string raw;
     while (socket_.Receive(&raw)) {
+      // As received, before it is classified.
+      if (log_ != nullptr)
+        log_->Record(RealtimeEventLog::Direction::kIn, raw);
       std::optional<VadSettings> vad_settings;
       {
         const std::lock_guard lock(vad_mutex_);
@@ -173,7 +195,7 @@ private:
       const auto status = gufo_realtime_voice_classify_client_event(
           protocol_.get(), raw_b.data, raw_b.len, vad_settings.has_value(),
           responding_.load(), &decision, &CopyBytes, &pcm, &SendOnSocket,
-          &socket_);
+          &outlet_);
       if (status == GUFO_REALTIME_VOICE_CLOSED)
         return;
       if (status != GUFO_REALTIME_VOICE_OK) {
@@ -238,7 +260,7 @@ private:
         // The client hears of the speech before the reply it interrupts ends.
         if (gufo_realtime_voice_vad_speech_started(
                 protocol_.get(), ms(event.sample), &CopyBytes, &vad_item_,
-                &SendOnSocket, &socket_) != GUFO_REALTIME_VOICE_OK) {
+                &SendOnSocket, &outlet_) != GUFO_REALTIME_VOICE_OK) {
           return false;
         }
         interrupting_ = settings.interrupt_response;
@@ -254,7 +276,7 @@ private:
         const auto id_b = Bytes(vad_item_);
         if (gufo_realtime_voice_vad_speech_stopped(
                 protocol_.get(), id_b.data, id_b.len, ms(event.sample),
-                &SendOnSocket, &socket_) != GUFO_REALTIME_VOICE_OK) {
+                &SendOnSocket, &outlet_) != GUFO_REALTIME_VOICE_OK) {
           return false;
         }
         // Too little speech is noise (a click, a breath): no turn.
@@ -303,7 +325,7 @@ private:
   static bool HostSendEvent(void* ctx, const std::uint8_t* data,
                             std::size_t len) noexcept {
     auto* self = static_cast<Session*>(ctx);
-    return SendOnSocket(&self->socket_, data, len);
+    return SendOnSocket(&self->outlet_, data, len);
   }
 
   static bool HostConfigure(void* ctx,
@@ -669,7 +691,7 @@ private:
     cancel_ = false;
     responding_ = true;
     if (gufo_realtime_voice_response_start(protocol_.get(), capture, &info,
-                                           &SendOnSocket, &socket_) !=
+                                           &SendOnSocket, &outlet_) !=
             GUFO_REALTIME_VOICE_OK ||
         !info.ok) {
       responding_ = false;
@@ -686,13 +708,13 @@ private:
       const auto b = Bytes(text);
       return sent = gufo_realtime_voice_response_reasoning(
                         protocol_.get(), b.data, b.len, &SendOnSocket,
-                        &socket_) == GUFO_REALTIME_VOICE_OK;
+                        &outlet_) == GUFO_REALTIME_VOICE_OK;
     };
     callbacks.on_text = [&](std::string_view text) {
       const auto b = Bytes(text);
       return sent = gufo_realtime_voice_response_text(
                         protocol_.get(), b.data, b.len, &SendOnSocket,
-                        &socket_) == GUFO_REALTIME_VOICE_OK;
+                        &outlet_) == GUFO_REALTIME_VOICE_OK;
     };
     callbacks.on_audio = [&](std::span<const float> samples) {
       // Playback on the client ends no sooner than this audio's duration
@@ -704,7 +726,7 @@ private:
       const auto b = Bytes(pcm);
       return sent = gufo_realtime_voice_response_audio(
                         protocol_.get(), b.data, b.len, &SendOnSocket,
-                        &socket_) == GUFO_REALTIME_VOICE_OK;
+                        &outlet_) == GUFO_REALTIME_VOICE_OK;
     };
 
     VoiceConversation::Reply reply;
@@ -744,11 +766,13 @@ private:
         .failure = Bytes(failure),
     };
     return gufo_realtime_voice_response_finish(protocol_.get(), &outcome,
-                                               &SendOnSocket, &socket_) ==
+                                               &SendOnSocket, &outlet_) ==
            GUFO_REALTIME_VOICE_OK;
   }
 
   WebSocket& socket_;
+  RealtimeEventLog* log_;
+  Outlet outlet_;
   AsrService& service_;
   std::string id_;
   std::unique_ptr<VoiceConversation> conversation_;
@@ -786,18 +810,27 @@ private:
 HttpResponse HandleVoiceWebSocket(const HttpRequest& request,
                                   AsrService& service) {
   return UpgradeWebSocket(
-      request, [&service, id = request.request_id](WebSocket& socket) {
+      request, [&service, id = request.request_id,
+                log_session = RealtimeEventLog::Session{
+                    .request_id = request.request_id,
+                    .model = service.model_id(),
+                    .user_agent = request.header("User-Agent"),
+                    .peer = request.client_id}](WebSocket& socket) {
+        // Off (nullptr) without --realtime-event-log-dir.
+        const auto log =
+            RealtimeEventLog::Open(service.realtime_event_log(), log_session);
+        Outlet outlet{socket, log.get()};
         std::string failure;
         auto conversation = service.CreateVoiceConversation(kRate, &failure);
         if (!conversation) {
           const auto b = Bytes(failure);
           (void)gufo_realtime_voice_session_unavailable(b.data, b.len,
-                                                        &SendOnSocket, &socket);
+                                                        &SendOnSocket, &outlet);
           socket.Close(1013);
           return;
         }
         Logger::Info("asr", "request=" + id + " event=conversation_open");
-        Session(socket, service, id, std::move(conversation)).Run();
+        Session(socket, service, id, std::move(conversation), log.get()).Run();
         Logger::Info("asr", "request=" + id + " event=conversation_closed");
       });
 }

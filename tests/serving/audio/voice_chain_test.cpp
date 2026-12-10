@@ -14,6 +14,8 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -38,6 +40,7 @@
 #include "src/serving/api/api_routes.hpp"
 #include "src/serving/audio/asr_service.hpp"
 #include "src/serving/audio/audio_stream.hpp"
+#include "src/serving/audio/realtime_event_log.hpp"
 #include "src/serving/audio/tts_service.hpp"
 
 namespace {
@@ -894,7 +897,7 @@ void HttpClientCancelsWhileSilent() {
 
 class RealtimeClient {
 public:
-  explicit RealtimeClient(int port) {
+  explicit RealtimeClient(int port, std::string_view user_agent = {}) {
     fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd_ < 0 || !net::SetSocketTimeouts(fd_, 10'000))
       return;
@@ -910,7 +913,11 @@ public:
         "GET /v1/realtime HTTP/1.1\r\nHost: localhost\r\n"
         "Upgrade: websocket\r\nConnection: Upgrade\r\n"
         "Sec-WebSocket-Version: 13\r\n"
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+        (user_agent.empty()
+             ? std::string()
+             : "User-Agent: " + std::string(user_agent) + "\r\n") +
+        "\r\n");
     std::string headers;
     while (ok_ && !headers.ends_with("\r\n\r\n")) {
       char c;
@@ -1836,6 +1843,403 @@ void SpeechRoutesShareTheChainTts() {
   plain_worker.join();
 }
 
+// The realtime event log (--realtime-event-log-dir) of a scripted session
+// through /v1/realtime: a spoken turn answered by a tool call and its
+// output, then a typed turn whose spoken reply the user interrupts
+// (response.cancel) and truncates. The log holds every client and server
+// event in order with audio reduced to sizes, between log.opened and
+// log.closed. The session's log is kept as
+// tests/serving/audio/data/realtime_event_log_session.jsonl (regenerated with
+// GUFO_WRITE_EVENT_LOG_FIXTURE=<path>); it is checked against the same
+// contract, so readers of the format can test against it.
+struct LogLine {
+  std::int64_t ts_us{0};
+  std::string dir;
+  json::Value event;
+};
+
+std::vector<LogLine> ReadEventLog(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  CHECK(in.good());
+  std::vector<LogLine> lines;
+  std::string text;
+  while (std::getline(in, text)) {
+    const auto line = json::parse(text);
+    CHECK(line.is_object() && line.members().size() == 4);
+    CHECK(line.find("v") != nullptr && line.find("v")->as_size(0) == 1);
+    const auto* ts = line.find("ts_us");
+    const auto* event = line.find("event");
+    CHECK(ts != nullptr && ts->is_number() && event != nullptr &&
+          event->is_object());
+    lines.push_back({static_cast<std::int64_t>(ts->as_size(0)),
+                     line.member_str("dir"), *event});
+  }
+  return lines;
+}
+
+std::vector<std::string> Types(const std::vector<LogLine>& lines,
+                               std::string_view dir) {
+  std::vector<std::string> types;
+  for (const auto& line : lines)
+    if (line.dir == dir)
+      types.push_back(line.event.member_str("type"));
+  return types;
+}
+
+// What every log must hold: the framing, the order and the audio sizes.
+void CheckEventLogContract(const std::vector<LogLine>& lines) {
+  CHECK(lines.size() >= 2);
+  CHECK(lines.front().dir == "meta" &&
+        lines.front().event.member_str("type") == "log.opened");
+  for (const char* key : {"request_id", "model", "user_agent", "peer"})
+    CHECK(lines.front().event.find(key) != nullptr &&
+          lines.front().event.find(key)->is_string());
+  const auto last = lines.back().event.member_str("type");
+  CHECK(lines.back().dir == "meta" &&
+        (last == "log.closed" || last == "log.truncated"));
+  std::int64_t previous = 0;
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    const auto& line = lines[i];
+    CHECK(line.ts_us > 1'600'000'000'000'000 && line.ts_us >= previous);
+    previous = line.ts_us;
+    CHECK(line.dir == "in" || line.dir == "out" ||
+          (line.dir == "meta" && (i == 0 || i + 1 == lines.size())));
+    const auto type = line.event.member_str("type");
+    if (type == "input_audio_buffer.append") {
+      CHECK(line.dir == "in" && !line.event.contains("audio") &&
+            line.event.find("audio_bytes") != nullptr &&
+            line.event.find("audio_bytes")->is_number());
+    }
+    if (type == "response.output_audio.delta") {
+      CHECK(line.dir == "out" && !line.event.contains("delta") &&
+            line.event.find("delta_bytes") != nullptr &&
+            line.event.find("delta_bytes")->as_size(0) > 0);
+    }
+  }
+}
+
+std::filesystem::path FreshDirectory(std::string_view name) {
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("voice_chain_test_" + std::string(name) + "_" +
+                    std::to_string(::getpid()));
+  std::filesystem::remove_all(dir);
+  CHECK(std::filesystem::create_directories(dir));
+  return dir;
+}
+
+std::vector<std::filesystem::path> Files(const std::filesystem::path& dir) {
+  std::vector<std::filesystem::path> files;
+  for (const auto& entry : std::filesystem::directory_iterator(dir))
+    files.push_back(entry.path());
+  return files;
+}
+
+// A voice server whose chain answers from canned chat responses, logging to
+// `log` (off when its dir is empty).
+struct LoggedVoiceServer {
+  CannedServer chat;
+  std::shared_ptr<FakeSynth> synth = std::make_shared<FakeSynth>();
+  std::shared_ptr<AsrService> asr;
+  std::unique_ptr<HttpServer> server;
+  std::jthread worker;
+  LoggedVoiceServer(std::vector<std::vector<std::string>> responses,
+                    const RealtimeEventLogOptions& log)
+      : chat(std::move(responses)) {
+    auto holder = std::make_shared<AsrService*>(nullptr);
+    asr = std::make_shared<AsrService>(AsrServiceOptions{
+        .validate_model = false,
+        .model_id = "voice",
+        .runner =
+            [](const gufo::ext::TranscriptionRequest&, const auto&,
+               gufo::ext::TranscriptionResult* out, std::string*) {
+              out->text = "what is the weather in Rome";
+              out->chunks = 1;
+              return true;
+            },
+        .voice =
+            [holder, synth = synth, url = chat.url()](std::uint32_t rate,
+                                                      std::string* error) {
+              return CreateChainConversation(
+                  {.chat = CreateHttpChainChatClient(url, "main-model"),
+                   .transcriber = CreateAsrChainTranscriber(*holder),
+                   .synthesizer = synth},
+                  rate, error);
+            },
+        .realtime_event_log = log});
+    *holder = asr.get();
+    server = std::make_unique<HttpServer>("127.0.0.1", 0, nullptr, nullptr,
+                                          nullptr, asr, HttpServerOptions{});
+    std::string error;
+    CHECK(server->start(&error));
+    worker = std::jthread([this] { server->run(); });
+  }
+  ~LoggedVoiceServer() {
+    server->stop();
+    worker.join();
+  }
+};
+
+const std::string kSseHead =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+    "Transfer-Encoding: chunked\r\n\r\n";
+
+// One typed turn answered in full; true when it completed.
+bool TypedTurn(int port) {
+  RealtimeClient client(port);
+  std::vector<json::Value> seen;
+  json::Value event;
+  if (!client.ok() || !client.WaitFor("session.created", &event, &seen))
+    return false;
+  CHECK(client.Text(
+      R"({"type":"conversation.item.create","item":{"type":"message",)"
+      R"("role":"user","content":[{"type":"input_text","text":"Hi."}]}})"));
+  CHECK(client.Text(R"({"type":"response.create"})"));
+  return client.WaitFor("response.done", &event, &seen) &&
+         event.find("response")->member_str("status") == "completed";
+}
+
+void RealtimeEventLogScriptedSession() {
+  const auto dir = FreshDirectory("eventlog");
+  auto call = json::Value::object();
+  call["tool_calls"] = json::parse(
+      R"([{"index":0,"id":"call_rt","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Rome\"}"}}])");
+  std::vector<json::Value> received;
+  std::vector<std::string> sent;
+  std::string appended_base64;
+  {
+    LoggedVoiceServer voice(
+        {{kSseHead, HexChunk(Chunk(call) + Finish("tool_calls")), "0\r\n\r\n"},
+         {kSseHead, HexChunk(Content("It is sunny. ") + Content("Enjoy Rome.")),
+          HexChunk(Finish()), "0\r\n\r\n"},
+         // A story the user interrupts after two sentences.
+         {kSseHead, HexChunk(Content("First one. Second one here. ")),
+          "@sleep 1500", HexChunk(Content("Third one.") + Finish()),
+          "0\r\n\r\n"}},
+        {.dir = dir});
+    RealtimeClient client(voice.server->port(), "voice-test-client/1.0");
+    CHECK(client.ok());
+    const auto send = [&](std::string text) {
+      sent.push_back(json::parse(text).member_str("type"));
+      CHECK(client.Text(text));
+    };
+    json::Value event;
+    CHECK(client.WaitFor("session.created", &event, &received));
+    send(
+        R"({"type":"session.update","session":{"type":"realtime","instructions":"Be brief.",)"
+        R"("audio":{"input":{"transcription":{"model":"voice"}}},)"
+        R"("tools":[{"type":"function","name":"get_weather","description":"Weather",)"
+        R"("parameters":{"type":"object"}}]}})");
+    CHECK(client.WaitFor("session.updated", &event, &received));
+    // A spoken turn: one second of PCM16 at 24 kHz.
+    std::string pcm(24000 * 2, '\0');
+    for (std::size_t i = 0; i < pcm.size(); i += 2)
+      pcm[i + 1] = static_cast<char>(i % 200 < 100 ? 0x20 : 0xE0);
+    appended_base64 = EncodeAudioBase64(pcm);
+    auto append = json::Value::object();
+    append["type"] = "input_audio_buffer.append";
+    append["audio"] = appended_base64;
+    send(append.dump());
+    send(R"({"type":"input_audio_buffer.commit"})");
+    CHECK(client.WaitFor("input_audio_buffer.committed", &event, &received));
+    send(R"({"type":"response.create"})");
+    CHECK(
+        client.WaitFor("conversation.item.input_audio_transcription.completed",
+                       &event, &received));
+    CHECK(event.member_str("transcript") == "what is the weather in Rome");
+    CHECK(client.WaitFor("response.function_call_arguments.done", &event,
+                         &received));
+    const auto call_id = event.member_str("call_id");
+    CHECK(client.WaitFor("response.done", &event, &received));
+    // The tool's output, then the spoken answer.
+    auto output = json::Value::object();
+    output["type"] = "conversation.item.create";
+    output["item"] = json::Value::object();
+    output["item"]["type"] = "function_call_output";
+    output["item"]["call_id"] = call_id;
+    output["item"]["output"] = R"({"sky":"sunny"})";
+    send(output.dump());
+    send(R"({"type":"response.create"})");
+    CHECK(client.WaitFor("response.done", &event, &received));
+    CHECK(event.find("response")->member_str("status") == "completed");
+    // A barge-in: the story is cancelled after two sentences played and its
+    // item truncated to what was heard.
+    send(R"({"type":"conversation.item.create","item":{"type":"message",)"
+         R"("role":"user","content":[{"type":"input_text",)"
+         R"("text":"Tell a story."}]}})");
+    send(R"({"type":"response.create"})");
+    CHECK(client.WaitFor("response.output_item.added", &event, &received));
+    const auto story = event.find("item")->member_str("id");
+    for (int i = 0; i < 4; ++i)
+      CHECK(client.WaitFor("response.output_audio.delta", &event, &received));
+    send(R"({"type":"response.cancel"})");
+    CHECK(client.WaitFor("response.done", &event, &received));
+    CHECK(event.find("response")->member_str("status") == "cancelled");
+    send(R"({"type":"conversation.item.truncate","item_id":")" + story +
+         R"(","content_index":0,"audio_end_ms":20})");
+    CHECK(client.WaitFor("conversation.item.truncated", &event, &received));
+  }
+
+  // One complete log, published under the request ID.
+  const auto files = Files(dir);
+  CHECK(files.size() == 1 && files[0].extension() == ".jsonl");
+  struct stat info{};
+  CHECK(::stat(files[0].c_str(), &info) == 0 && (info.st_mode & 0777) == 0644);
+  const auto lines = ReadEventLog(files[0]);
+  CheckEventLogContract(lines);
+  const auto& opened = lines.front().event;
+  CHECK(opened.member_str("request_id") == files[0].stem().string());
+  CHECK(opened.member_str("model") == "voice");
+  CHECK(opened.member_str("user_agent") == "voice-test-client/1.0");
+  CHECK(opened.member_str("peer") == "127.0.0.1");
+  CHECK(lines.back().event.member_str("type") == "log.closed");
+  // Every client event, in the order sent.
+  CHECK(Types(lines, "in") == sent);
+  // Every server event the client read, in order and as sent.
+  std::vector<const LogLine*> out;
+  for (const auto& line : lines)
+    if (line.dir == "out")
+      out.push_back(&line);
+  CHECK(out.size() >= received.size());
+  std::size_t delta_bytes = 0, deltas = 0;
+  for (std::size_t i = 0; i < received.size(); ++i) {
+    const auto& logged = out[i]->event;
+    CHECK(logged.member_str("type") == received[i].member_str("type"));
+    CHECK(logged.member_str("event_id") == received[i].member_str("event_id"));
+    if (received[i].member_str("type") == "response.output_audio.delta") {
+      std::string decoded;
+      CHECK(DecodeAudioBase64(received[i].member_str("delta"), 1U << 24,
+                              &decoded));
+      CHECK(logged.find("delta_bytes")->as_size(0) == decoded.size());
+      delta_bytes += decoded.size();
+      ++deltas;
+    } else {
+      // Negative control: other events are logged as sent.
+      CHECK(logged.dump() == received[i].dump());
+    }
+  }
+  CHECK(deltas >= 4 && delta_bytes > 0);
+  for (const auto& line : lines)
+    if (line.event.member_str("type") == "input_audio_buffer.append")
+      CHECK(line.event.find("audio_bytes")->as_size(0) == 24000 * 2);
+  // No audio anywhere in the file.
+  std::ifstream raw(files[0], std::ios::binary);
+  const std::string text((std::istreambuf_iterator<char>(raw)),
+                         std::istreambuf_iterator<char>());
+  CHECK(text.find(appended_base64.substr(0, 64)) == std::string::npos);
+  for (const auto& event : received)
+    if (event.member_str("type") == "response.output_audio.delta")
+      CHECK(text.find(event.member_str("delta")) == std::string::npos);
+  CHECK(Count(received, "response.output_audio.delta") == deltas);
+  // The barge-in is in the log: cancel, cancelled reply, truncation.
+  const auto in_types = Types(lines, "in");
+  CHECK(std::find(in_types.begin(), in_types.end(), "response.cancel") !=
+        in_types.end());
+  if (const char* keep = std::getenv("GUFO_WRITE_EVENT_LOG_FIXTURE"))
+    std::filesystem::copy_file(
+        files[0], keep, std::filesystem::copy_options::overwrite_existing);
+  std::filesystem::remove_all(dir);
+}
+
+// The committed fixture still follows the contract and holds the scripted
+// session's turn, tool call and barge-in.
+void RealtimeEventLogFixture() {
+  const auto lines = ReadEventLog(REALTIME_EVENT_LOG_FIXTURE);
+  CheckEventLogContract(lines);
+  CHECK(lines.back().event.member_str("type") == "log.closed");
+  const auto in = Types(lines, "in"), out = Types(lines, "out");
+  for (const char* type : {"session.update", "input_audio_buffer.append",
+                           "input_audio_buffer.commit", "response.create",
+                           "conversation.item.create", "response.cancel",
+                           "conversation.item.truncate"})
+    CHECK(std::find(in.begin(), in.end(), type) != in.end());
+  for (const char* type :
+       {"session.created", "input_audio_buffer.committed",
+        "conversation.item.input_audio_transcription.completed",
+        "response.function_call_arguments.done", "response.output_audio.delta",
+        "response.done", "conversation.item.truncated"})
+    CHECK(std::find(out.begin(), out.end(), type) != out.end());
+}
+
+// Without a directory there is no log; a directory that cannot be written
+// turns the log off and the conversation goes on.
+void RealtimeEventLogOffAndUnwritable() {
+  const auto dir = FreshDirectory("eventlog_off");
+  {
+    LoggedVoiceServer voice(
+        {{kSseHead, HexChunk(Content("Hello.") + Finish()), "0\r\n\r\n"}}, {});
+    CHECK(TypedTurn(voice.server->port()));
+  }
+  CHECK(Files(dir).empty());
+  const auto missing = dir / "missing";
+  {
+    LoggedVoiceServer voice(
+        {{kSseHead, HexChunk(Content("Hello.") + Finish()), "0\r\n\r\n"}},
+        {.dir = missing});
+    CHECK(TypedTurn(voice.server->port()));
+  }
+  CHECK(!std::filesystem::exists(missing) && Files(dir).empty());
+  // Negative control: the same turn with the directory is logged.
+  {
+    LoggedVoiceServer voice(
+        {{kSseHead, HexChunk(Content("Hello.") + Finish()), "0\r\n\r\n"}},
+        {.dir = dir});
+    CHECK(TypedTurn(voice.server->port()));
+  }
+  CHECK(Files(dir).size() == 1);
+  std::filesystem::remove_all(dir);
+}
+
+// The sink alone: the cap ends a log with log.truncated, a log is .part
+// until closed, and a closed log never replaces an existing one.
+void RealtimeEventLogSink() {
+  const auto dir = FreshDirectory("eventlog_sink");
+  const RealtimeEventLog::Session session{
+      .request_id = "r7", .model = "m", .user_agent = "ua", .peer = "p"};
+  {
+    auto log = RealtimeEventLog::Open({.dir = dir, .max_bytes = 1024}, session);
+    CHECK(log != nullptr);
+    CHECK(std::filesystem::exists(dir / "r7.jsonl.part") &&
+          !std::filesystem::exists(dir / "r7.jsonl"));
+    for (int i = 0; i < 50; ++i)
+      log->Record(RealtimeEventLog::Direction::kOut,
+                  R"({"type":"response.output_text.delta","delta":"word "})");
+    log->Close();
+    log->Record(RealtimeEventLog::Direction::kIn, R"({"type":"late"})");
+  }
+  CHECK(!std::filesystem::exists(dir / "r7.jsonl.part"));
+  const auto lines = ReadEventLog(dir / "r7.jsonl");
+  CheckEventLogContract(lines);
+  CHECK(lines.back().event.member_str("type") == "log.truncated");
+  CHECK(lines.size() > 3 && lines.size() < 50);
+  CHECK(std::filesystem::file_size(dir / "r7.jsonl") <= 1024 + 128);
+  for (const auto& line : lines)
+    CHECK(line.event.member_str("type") != "late");
+  // The same request ID again: the existing log stays, the new one is kept
+  // as .part.
+  {
+    auto log = RealtimeEventLog::Open({.dir = dir}, session);
+    CHECK(log != nullptr);
+  }
+  CHECK(ReadEventLog(dir / "r7.jsonl").back().event.member_str("type") ==
+        "log.truncated");
+  CHECK(std::filesystem::exists(dir / "r7.jsonl.part"));
+  // Reduction: audio to sizes, anything else as sent on one line.
+  const auto append = json::parse(RealtimeEventLog::Reduce(
+      R"({"type":"input_audio_buffer.append","audio":"AAAAAA==","event_id":"e"})"));
+  CHECK(!append.contains("audio") && append.member_size("audio_bytes") == 4 &&
+        append.member_str("event_id") == "e");
+  const auto delta = json::parse(RealtimeEventLog::Reduce(
+      R"({"type":"response.output_audio.delta","delta":"AAAA","item_id":"i"})"));
+  CHECK(!delta.contains("delta") && delta.member_size("delta_bytes") == 3);
+  // Negative control: a text delta keeps its delta.
+  CHECK(RealtimeEventLog::Reduce(
+            R"({"type":"response.output_text.delta","delta":"AAAA"})") ==
+        R"({"type":"response.output_text.delta","delta":"AAAA"})");
+  CHECK(RealtimeEventLog::Reduce("{\"type\":\n\"x\"}") == R"({"type":"x"})");
+  CHECK(RealtimeEventLog::Reduce("not json") == R"({"unparsed_bytes":8})");
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1845,6 +2249,16 @@ int main(int argc, char** argv) {
     RealtimeDelegateTaskImmediateOutput();
     ReentryVectors();
     std::puts("voice_chain_test: reentry ok");
+    return 0;
+  }
+  // "eventlog": only the realtime event log cases (their mutants must fail
+  // one of them).
+  if (argc > 1 && std::string_view(argv[1]) == "eventlog") {
+    RealtimeEventLogSink();
+    RealtimeEventLogOffAndUnwritable();
+    RealtimeEventLogScriptedSession();
+    RealtimeEventLogFixture();
+    std::puts("voice_chain_test: eventlog ok");
     return 0;
   }
   // "speech": only the speech-route case (its mutants must fail it).
@@ -1872,6 +2286,10 @@ int main(int argc, char** argv) {
   RealtimeDelegateTaskImmediateOutput();
   ReentryVectors();
   SpeechRoutesShareTheChainTts();
+  RealtimeEventLogSink();
+  RealtimeEventLogOffAndUnwritable();
+  RealtimeEventLogScriptedSession();
+  RealtimeEventLogFixture();
   std::puts("voice_chain_test: ok");
   return 0;
 }

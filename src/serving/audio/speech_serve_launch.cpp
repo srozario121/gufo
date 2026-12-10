@@ -142,6 +142,31 @@ std::optional<bool> VoiceChainRequested(const SpeechServeConfig& config) {
   return true;
 }
 
+// `serve asr --realtime-event-log-*`: the log's options, after checking
+// them; nullopt after reporting the error.
+std::optional<RealtimeEventLogOptions> EventLogOptions(
+    const SpeechServeConfig& config) {
+  constexpr std::uint64_t kMaxMib = std::uint64_t{1} << 20;
+  if (config.realtime_event_log_max_mib == 0 ||
+      config.realtime_event_log_max_mib > kMaxMib) {
+    std::cerr << "Error: --realtime-event-log-max-mib must be between 1 and "
+              << kMaxMib << '\n';
+    return std::nullopt;
+  }
+  RealtimeEventLogOptions options{
+      .dir = config.realtime_event_log_dir,
+      .max_bytes = config.realtime_event_log_max_mib << 20};
+  std::error_code error;
+  if (!options.dir.empty() &&
+      !std::filesystem::is_directory(options.dir, error)) {
+    std::cerr << "Error: --realtime-event-log-dir must be an existing "
+                 "directory: "
+              << options.dir.string() << '\n';
+    return std::nullopt;
+  }
+  return options;
+}
+
 // Loads the chain's TTS model and picks its speaker; null after reporting
 // the error.
 std::shared_ptr<TtsService> LoadVoiceChainTts(const SpeechServeConfig& config,
@@ -244,6 +269,10 @@ std::optional<ServeResult> LaunchSpeechServer(ServeLaunchContext& context,
   const auto voice_chain = VoiceChainRequested(config);
   if (!voice_chain)
     return ServeResult{.exit_code = 2};
+  const auto event_log = is_tts ? std::optional(RealtimeEventLogOptions{})
+                                : EventLogOptions(config);
+  if (!event_log)
+    return ServeResult{.exit_code = 2};
   ModelLoadLog load_log(subcommand, config.model);
   const auto& names = config.served_model_names;
   if (is_tts) {
@@ -289,6 +318,7 @@ std::optional<ServeResult> LaunchSpeechServer(ServeLaunchContext& context,
         .model_id = PrimaryModelName(names),
         .model_aliases = ModelAliases(names),
         .runner = {},
+        .realtime_event_log = *event_log,
     };
     // The chain transcribes with the service it is part of, which exists
     // only once constructed; conversations open after that.
@@ -339,6 +369,11 @@ std::optional<ServeResult> LaunchSpeechServer(ServeLaunchContext& context,
                               " model=" + config.voice_chain_model +
                               " tts=" + config.voice_chain_tts.string() +
                               " voice=" + chain_speaker);
+    if (!event_log->dir.empty())
+      Logger::Info(
+          "asr",
+          "event=realtime_event_log dir=" + event_log->dir.string() +
+              " max_mib=" + std::to_string(config.realtime_event_log_max_mib));
     load_log.Complete(
         "model=" + context.services().asr->model_id() +
         " sessions=1 context_tokens=" + std::to_string(config.context));

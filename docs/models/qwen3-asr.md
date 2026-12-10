@@ -87,6 +87,9 @@ the cut one whole. Turns with no words get no answer, and reasoning is never
 spoken. Clients may pick any of the TTS model's speakers, set per-reply
 instructions or `tool_choice: "none"`, delete their latest turn, and ask for
 out-of-band replies, whose function calls cannot be answered.
+`--realtime-event-log-dir DIR` writes each conversation's events, with audio
+reduced to its size, to `DIR/<request id>.jsonl` (capped by
+`--realtime-event-log-max-mib`, default 64) for offline inspection.
 
 ## Serving
 

@@ -112,6 +112,17 @@ def main():
     text = check(["serve", "asr", "--model", "/missing"], 1,
                  "Error enabling Qwen3-ASR service")
     assert "voice-chain" not in text and "voice_chain" not in text
+    # The realtime event log: asr only; an existing directory and a positive
+    # cap, checked before the model loads.
+    text = check(["serve", "asr", "--help"], 0,
+                 "--realtime-event-log-dir <DIR>")
+    assert "Event log:" in text and "--realtime-event-log-max-mib <N>" in text
+    assert "--realtime-event-log" not in check(["serve", "tts", "--help"], 0,
+                                               "--voice")
+    check(["serve", "asr", "--model", "/missing", "--realtime-event-log-dir",
+           "/missing-events"], 2, "must be an existing directory")
+    check(["serve", "asr", "--model", "/missing", "--realtime-event-log-max-mib",
+           "0"], 2, "must be between 1 and")
     text = check(["transcribe", "--help"], 0, "--prompt")
     assert "--context" in text
 

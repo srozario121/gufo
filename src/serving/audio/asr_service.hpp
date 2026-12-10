@@ -12,6 +12,7 @@
 
 #include "gufo/ext/asr.hpp"
 #include "src/serving/audio/realtime_audio.hpp"
+#include "src/serving/audio/realtime_event_log.hpp"
 
 namespace gufo::server {
 
@@ -38,6 +39,8 @@ struct AsrServiceOptions {
       live;
   std::function<std::unique_ptr<VoiceConversation>(std::uint32_t, std::string*)>
       voice;
+  /// Where spoken conversations log their wire events; off by default.
+  RealtimeEventLogOptions realtime_event_log;
 };
 
 /// Synchronous, bounded native HIP Qwen3-ASR-1.7B service.
@@ -74,6 +77,8 @@ public:
   [[nodiscard]] bool supports_voice() const noexcept;
   [[nodiscard]] std::unique_ptr<VoiceConversation> CreateVoiceConversation(
       std::uint32_t rate, std::string* error);
+  [[nodiscard]] const RealtimeEventLogOptions& realtime_event_log()
+      const noexcept;
 
 private:
   struct Impl;
