@@ -60,6 +60,10 @@ struct TtsServiceOptions {
   /// The runner admits concurrent requests itself (for example by batching
   /// them); requests then skip the service's one-at-a-time gate.
   bool concurrent{false};
+  /// The voice a request that names none uses, when the model has it (the
+  /// voice chain's speaker, so its speech routes sound like the
+  /// conversation). Empty keeps the model's own default.
+  std::string default_voice;
 };
 
 /// Synchronous, bounded native HIP Qwen3-TTS service.

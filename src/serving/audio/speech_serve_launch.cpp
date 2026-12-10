@@ -161,6 +161,11 @@ std::shared_ptr<TtsService> LoadVoiceChainTts(const SpeechServeConfig& config,
         .voices = {},
         .voice_presets = {},
         .runner = {},
+        .concurrent = false,
+        // The speech routes speak with the conversation's voice by default.
+        .default_voice = config.voice_chain_voice.empty()
+                             ? std::string("vivian")
+                             : config.voice_chain_voice,
     });
   } catch (const std::exception& error) {
     std::cerr << "Error loading --voice-chain-tts: " << error.what() << '\n';
@@ -294,6 +299,10 @@ std::optional<ServeResult> LaunchSpeechServer(ServeLaunchContext& context,
       auto chain_tts = LoadVoiceChainTts(config, &chain_speaker, &exit_code);
       if (!chain_tts)
         return ServeResult{.exit_code = exit_code};
+      // The same TTS also serves /v1/audio/speech and /v1/audio/speech/stream;
+      // its one-at-a-time gate serialises those with the conversation's
+      // replies, first come.
+      context.services().tts = chain_tts;
       asr_options.voice =
           [chain_asr,
            chat = CreateHttpChainChatClient(config.voice_chain_llm,

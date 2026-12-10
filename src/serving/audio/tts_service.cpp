@@ -139,6 +139,13 @@ struct TtsService::Impl {
         options.voices.push_back(name);
       }
     }
+    if (!options.default_voice.empty() &&
+        std::ranges::find(options.voices, options.default_voice) !=
+            options.voices.end()) {
+      // A model that otherwise needs a named voice falls back to this one.
+      options.conditioning->default_voice = options.default_voice;
+      options.conditioning->require_voice = false;
+    }
     std::ranges::sort(options.voices);
     ready = true;
   }

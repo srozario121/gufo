@@ -38,6 +38,7 @@
 #include "src/serving/api/api_routes.hpp"
 #include "src/serving/audio/asr_service.hpp"
 #include "src/serving/audio/audio_stream.hpp"
+#include "src/serving/audio/tts_service.hpp"
 
 namespace {
 using namespace gufo::server;
@@ -1639,6 +1640,202 @@ void RealtimeDelegateTaskImmediateOutput() {
             R"({"job":"j1a2b3c","status":"queued"})");
 }
 
+// The voice process's speech routes speak with the chain's TTS. A plain
+// HTTP exchange on loopback: (status code, body).
+std::pair<int, std::string> HttpExchange(int port, const std::string& request) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0 && net::SetSocketTimeouts(fd, 10'000));
+  sockaddr_in address{.sin_family = AF_INET,
+                      .sin_port = htons(static_cast<std::uint16_t>(port)),
+                      .sin_addr = {},
+                      .sin_zero = {}};
+  CHECK(::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) == 1);
+  CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) ==
+        0);
+  CHECK(net::SendNoSignal(fd, request.data(), request.size()) ==
+        static_cast<std::ptrdiff_t>(request.size()));
+  std::string response;
+  char buffer[4096];
+  // A WebSocket upgrade stays open: its headers are enough.
+  const bool upgrade = request.find("Upgrade: websocket") != std::string::npos;
+  while (true) {
+    const auto got = ::recv(fd, buffer, sizeof(buffer), 0);
+    if (got <= 0)
+      break;
+    response.append(buffer, std::size_t(got));
+    if (upgrade && response.find("\r\n\r\n") != std::string::npos)
+      break;
+  }
+  ::shutdown(fd, SHUT_RDWR);
+  net::CloseSocket(fd);
+  const auto space = response.find(' ');
+  const int code =
+      space == std::string::npos ? 0 : std::atoi(response.c_str() + space + 1);
+  const auto end = response.find("\r\n\r\n");
+  return {code,
+          end == std::string::npos ? std::string{} : response.substr(end + 4)};
+}
+
+std::pair<int, std::string> PostSpeech(int port, const std::string& body) {
+  return HttpExchange(port,
+                      "POST /v1/audio/speech HTTP/1.1\r\nHost: localhost\r\n"
+                      "Content-Type: application/json\r\nContent-Length: " +
+                          std::to_string(body.size()) +
+                          "\r\nConnection: close\r\n\r\n" + body);
+}
+
+void SpeechRoutesShareTheChainTts() {
+  // A fake Qwen3-TTS runner: each synthesis takes 150 ms, and the test records
+  // the speaker and the most syntheses ever running at once.
+  struct Rig {
+    std::mutex mutex;
+    int running{0}, most{0};
+    std::vector<std::string> speakers;
+  };
+  auto rig = std::make_shared<Rig>();
+  auto tts = std::make_shared<TtsService>(TtsServiceOptions{
+      .model_root = {},
+      .validate_model = false,
+      .model_id = "qwen3-tts",
+      .voices = {"vivian", "ryan"},
+      .runner =
+          [rig](const gufo::ext::SynthesisRequest& request,
+                const gufo::ext::CancellationCheck&,
+                gufo::ext::SynthesisResult* result, std::string*) {
+            {
+              const std::lock_guard lock(rig->mutex);
+              rig->speakers.push_back(request.speaker);
+              rig->most = std::max(rig->most, ++rig->running);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            result->sample_rate = 24000;
+            result->samples.assign(2400, 0.25F);
+            result->sample_count = result->samples.size();
+            if (request.on_audio)
+              (void)request.on_audio(result->samples);
+            {
+              const std::lock_guard lock(rig->mutex);
+              --rig->running;
+            }
+            return true;
+          },
+      // As serve asr sets it: the chain's speaker. Not "vivian", the
+      // request's own default, so an ignored default cannot pass.
+      .default_voice = "ryan",
+  });
+  CHECK(tts->ready());
+
+  const std::string head =
+      "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+      "Transfer-Encoding: chunked\r\n\r\n";
+  CannedServer chat(std::vector<std::vector<std::string>>{
+      {head, HexChunk(Content("One. Two. Three.") + Finish()), "0\r\n\r\n"}});
+  auto holder = std::make_shared<AsrService*>(nullptr);
+  auto asr = std::make_shared<AsrService>(AsrServiceOptions{
+      .validate_model = false,
+      .model_id = "voice",
+      .runner =
+          [](const gufo::ext::TranscriptionRequest&, const auto&,
+             gufo::ext::TranscriptionResult* out, std::string*) {
+            out->text = "unused";
+            out->chunks = 1;
+            return true;
+          },
+      .voice =
+          [holder, tts, url = chat.url()](std::uint32_t rate,
+                                          std::string* error) {
+            return CreateChainConversation(
+                {.chat = CreateHttpChainChatClient(url, "main-model"),
+                 .transcriber = CreateAsrChainTranscriber(*holder),
+                 .synthesizer = CreateTtsChainSynthesizer(tts, "ryan")},
+                rate, error);
+          }});
+  *holder = asr.get();
+  HttpServer server("127.0.0.1", 0, nullptr, nullptr, tts, asr, {});
+  std::string error;
+  CHECK(server.start(&error));
+  std::jthread worker([&] { server.run(); });
+
+  // 1. No voice named: the chain's speaker.
+  auto [code, audio] = PostSpeech(
+      server.port(),
+      R"({"model":"qwen3-tts","input":"Hello there.","response_format":"wav"})");
+  if (code != 200)
+    std::fprintf(stderr, "voice_chain_test: speech answered %d %s\n", code,
+                 audio.substr(0, 300).c_str());
+  CHECK(code == 200 && audio.size() > 44);
+  {
+    const std::lock_guard lock(rig->mutex);
+    CHECK(!rig->speakers.empty() && rig->speakers.back() == "ryan");
+  }
+  // 2. A named voice is honoured.
+  std::tie(code, audio) = PostSpeech(
+      server.port(),
+      R"({"model":"qwen3-tts","input":"Hi.","voice":"vivian","response_format":"wav"})");
+  CHECK(code == 200);
+  {
+    const std::lock_guard lock(rig->mutex);
+    CHECK(rig->speakers.back() == "vivian");
+  }
+  // 3. The streaming route upgrades.
+  CHECK(
+      HttpExchange(server.port(),
+                   "GET /v1/audio/speech/stream HTTP/1.1\r\nHost: localhost\r\n"
+                   "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                   "Sec-WebSocket-Version: 13\r\n"
+                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+          .first == 101);
+
+  // 4. A speech request during a realtime reply waits for the gate: the two
+  //    never synthesise at once, and both finish.
+  std::vector<json::Value> log;
+  int during = 0;
+  {
+    RealtimeClient client(server.port());
+    CHECK(client.ok());
+    json::Value event;
+    CHECK(client.WaitFor("session.created", &event, &log));
+    CHECK(client.Text(
+        R"({"type":"conversation.item.create","item":{"type":"message",)"
+        R"("role":"user","content":[{"type":"input_text","text":"Count."}]}})"));
+    CHECK(client.Text(R"({"type":"response.create"})"));
+    CHECK(client.WaitFor("response.output_audio.delta", &event, &log));
+    std::thread speech([&] {
+      during =
+          PostSpeech(
+              server.port(),
+              R"({"model":"qwen3-tts","input":"Meanwhile.","response_format":"wav"})")
+              .first;
+    });
+    CHECK(client.WaitFor("response.done", &event, &log));
+    CHECK(event.find("response")->member_str("status") == "completed");
+    speech.join();
+  }
+  server.stop();
+  worker.join();
+  CHECK(during == 200);
+  CHECK(Count(log, "error") == 0);
+  {
+    const std::lock_guard lock(rig->mutex);
+    // Two speech requests, three sentences, one more speech request.
+    CHECK(rig->speakers.size() == 6);
+    if (rig->most != 1)
+      std::fprintf(stderr, "voice_chain_test: %d syntheses ran at once\n",
+                   rig->most);
+    CHECK(rig->most == 1);
+  }
+
+  // 5. Negative control: an asr server without a TTS has no speech route.
+  HttpServer plain("127.0.0.1", 0, nullptr, nullptr, nullptr, asr, {});
+  CHECK(plain.start(&error));
+  std::jthread plain_worker([&] { plain.run(); });
+  CHECK(
+      PostSpeech(plain.port(), R"({"model":"qwen3-tts","input":"x"})").first ==
+      503);
+  plain.stop();
+  plain_worker.join();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1648,6 +1845,12 @@ int main(int argc, char** argv) {
     RealtimeDelegateTaskImmediateOutput();
     ReentryVectors();
     std::puts("voice_chain_test: reentry ok");
+    return 0;
+  }
+  // "speech": only the speech-route case (its mutants must fail it).
+  if (argc > 1 && std::string_view(argv[1]) == "speech") {
+    SpeechRoutesShareTheChainTts();
+    std::puts("voice_chain_test: speech ok");
     return 0;
   }
   SpokenTurnStreamsTextAndSpeech();
@@ -1668,6 +1871,7 @@ int main(int argc, char** argv) {
   RealtimeTruncateAfterNextTurn();
   RealtimeDelegateTaskImmediateOutput();
   ReentryVectors();
+  SpeechRoutesShareTheChainTts();
   std::puts("voice_chain_test: ok");
   return 0;
 }
