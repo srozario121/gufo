@@ -16,8 +16,9 @@
 //
 // One line per shape and token count: the median launch time of each route
 // (the engine's F16 kernel, the packed one, this file's row body on the F16
-// bytes with the engine's conversion and with shifts, and the same values
-// as BF16 through the engine's kernel and through this body)
+// bytes with the engine's conversion and with shifts, each also with one
+// 64-bit load per step, and the same values as BF16 through the engine's
+// kernel and through this body)
 // over a weight pool larger than the last-level cache, their ratio, the read
 // rate of each on its own bytes, and whether every output matched bytewise.
 // A timed sample is a burst of launches on consecutive pool slots (a single
@@ -57,11 +58,19 @@ constexpr std::size_t PackedRowBytes(std::size_t k) {
 /// row; kHalf converts the plain F16 row's as the engine does (the control:
 /// this body on the engine's own bytes); kHalfShift rebuilds the same float
 /// from the F16 bits with shifts (a subnormal takes the conversion); kBf16
-/// reads plain BF16 bytes (a shift).
+/// reads plain BF16 bytes (a shift). kHalf64Shift and kHalf64 are kHalfShift
+/// and kHalf with the step's four F16 values read as one 64-bit load.
 /// Every load of a pass of kSteps steps is issued before any is used; the
 /// rare raw block is read again where it is used, so no load waits on a
 /// branch.
-enum Mode : int { kPacked = 0, kHalf = 1, kHalfShift = 2, kBf16 = 3 };
+enum Mode : int {
+  kPacked = 0,
+  kHalf = 1,
+  kHalfShift = 2,
+  kBf16 = 3,
+  kHalf64Shift = 4,
+  kHalf64 = 5,
+};
 
 template<int kMode, unsigned tokens, unsigned kSteps>
 __global__ void PackedGemmKernel(const std::uint8_t* w, const std::uint16_t* raw,
@@ -84,6 +93,7 @@ __global__ void PackedGemmKernel(const std::uint8_t* w, const std::uint16_t* raw
     std::uint32_t o4[kSteps];
     std::uint32_t bb[kSteps];
     ushort4 h4[kSteps];
+    std::uint64_t v8[kSteps];
     float xv[kSteps][tokens][4];
 #pragma unroll
     for (unsigned st = 0; st < kSteps; ++st) {
@@ -94,6 +104,9 @@ __global__ void PackedGemmKernel(const std::uint8_t* w, const std::uint16_t* raw
         o4[st] = reinterpret_cast<const std::uint16_t*>(
             static_cast<const void*>(nib))[i0 / 4];
         bb[st] = base[i0 / 32];
+      } else if constexpr (kMode == kHalf64Shift || kMode == kHalf64) {
+        v8[st] = reinterpret_cast<const std::uint64_t*>(
+            static_cast<const void*>(sm))[i0 / 4];
       } else {
         h4[st] = reinterpret_cast<const ushort4*>(
             static_cast<const void*>(sm))[i0 / 4];
@@ -138,8 +151,25 @@ __global__ void PackedGemmKernel(const std::uint8_t* w, const std::uint16_t* raw
         wv[1] = Bf16ToF32(h4[st].y);
         wv[2] = Bf16ToF32(h4[st].z);
         wv[3] = Bf16ToF32(h4[st].w);
-      } else if constexpr (kMode == kHalfShift) {
-        const std::uint32_t h[4] = {h4[st].x, h4[st].y, h4[st].z, h4[st].w};
+      } else if constexpr (kMode == kHalf64) {
+#pragma unroll
+        for (unsigned r = 0; r < 4; ++r) {
+          wv[r] = __half2float(__ushort_as_half(
+              static_cast<unsigned short>(v8[st] >> (16 * r))));
+        }
+      } else if constexpr (kMode == kHalfShift || kMode == kHalf64Shift) {
+        std::uint32_t h[4];
+        if constexpr (kMode == kHalf64Shift) {
+#pragma unroll
+          for (unsigned r = 0; r < 4; ++r) {
+            h[r] = static_cast<std::uint32_t>(v8[st] >> (16 * r)) & 0xFFFFU;
+          }
+        } else {
+          h[0] = h4[st].x;
+          h[1] = h4[st].y;
+          h[2] = h4[st].z;
+          h[3] = h4[st].w;
+        }
         bool plain = true;
 #pragma unroll
         for (unsigned r = 0; r < 4; ++r) {
@@ -153,10 +183,11 @@ __global__ void PackedGemmKernel(const std::uint8_t* w, const std::uint16_t* raw
           plain = plain && ((e != 0 && e != 31U) || (h[r] & 0x7FFFU) == 0);
         }
         if (__builtin_expect(!plain, 0)) {
-          wv[0] = __half2float(__ushort_as_half(h4[st].x));
-          wv[1] = __half2float(__ushort_as_half(h4[st].y));
-          wv[2] = __half2float(__ushort_as_half(h4[st].z));
-          wv[3] = __half2float(__ushort_as_half(h4[st].w));
+#pragma unroll
+          for (unsigned r = 0; r < 4; ++r) {
+            wv[r] = __half2float(
+                __ushort_as_half(static_cast<unsigned short>(h[r])));
+          }
         }
       } else {
         wv[0] = __half2float(__ushort_as_half(h4[st].x));
@@ -250,7 +281,8 @@ void PackedGemm(const std::uint8_t* w, const std::uint16_t* raw, const float* x,
 }
 
 /// A plain 16-bit row through this file's row body: 1 the F16 conversion (the
-/// control), 2 F16 rebuilt with shifts, 3 BF16.
+/// control), 2 F16 rebuilt with shifts, 3 BF16, 4 and 5 as 2 and 1 with one
+/// 64-bit load per step.
 void LocalGemm(int mode, const std::uint8_t* w, const float* x, float* out,
                std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
                hipStream_t stream) {
@@ -261,6 +293,11 @@ void LocalGemm(int mode, const std::uint8_t* w, const float* x, float* out,
       return LaunchLocal<kHalfShift>(w, nullptr, x, out, tokens, m, k, stream);
     case kBf16:
       return LaunchLocal<kBf16>(w, nullptr, x, out, tokens, m, k, stream);
+    case kHalf64Shift:
+      return LaunchLocal<kHalf64Shift>(w, nullptr, x, out, tokens, m, k,
+                                       stream);
+    case kHalf64:
+      return LaunchLocal<kHalf64>(w, nullptr, x, out, tokens, m, k, stream);
     default:
       throw std::logic_error("unknown local projection mode");
   }
@@ -418,7 +455,7 @@ float Median(std::vector<float> v) {
   return v[v.size() / 2];
 }
 
-constexpr int kRoutes = 6;
+constexpr int kRoutes = 8;
 
 struct Shape {
   const char* name;
@@ -528,7 +565,8 @@ int main(int argc, char** argv) {
       const std::size_t out_bytes = std::size_t{tokens} * s.m * 4;
       // Routes: 0 the engine's F16 kernel (the reference), 1 packed, 2 this
       // body on F16 (control), 3 this body on F16 with shifts, 4 the engine's
-      // BF16 kernel, 5 this body on BF16.
+      // BF16 kernel, 5 this body on BF16, 6 this body on F16 with one 64-bit
+      // load per step and shifts, 7 the same load with the conversion.
       float* out[kRoutes];
       std::vector<std::uint8_t> got[kRoutes];
       std::vector<float> ms[kRoutes];
@@ -567,9 +605,15 @@ int main(int argc, char** argv) {
                 q::SmallGemm(bf + slot * plain_slot, q::WeightType::kBF16, x,
                              out[r], tokens, s.m, s.k, nullptr);
                 break;
-              default:
+              case 5:
                 q::LocalGemm(3, bf + slot * plain_slot, x, out[r], tokens, s.m,
                              s.k, nullptr);
+                break;
+              case 6:
+                q::LocalGemm(4, f16, x, out[r], tokens, s.m, s.k, nullptr);
+                break;
+              default:
+                q::LocalGemm(5, f16, x, out[r], tokens, s.m, s.k, nullptr);
                 break;
             }
           }
@@ -598,12 +642,15 @@ int main(int argc, char** argv) {
           "row %s tokens %u plain_ms %.4f packed_ms %.4f ratio %.4f "
           "plain_gbps %.1f packed_gbps %.1f local_ratio %.4f shift_ms %.4f "
           "shift_ratio %.4f bf16_ms %.4f bf16_ratio %.4f bf16local_ms %.4f "
-          "bf16local_ratio %.4f identical %s%s%s%s%s\n",
+          "bf16local_ratio %.4f load64shift_ms %.4f load64shift_ratio %.4f "
+          "load64_ms %.4f load64_ratio %.4f identical %s%s%s%s%s%s%s\n",
           s.name, tokens, med[0], med[1], med[1] / med[0],
           plain_bytes / 1e6 / med[0], (packed_bytes + raw_bytes) / 1e6 / med[1],
           med[2] / med[0], med[3], med[3] / med[0], med[4], med[4] / med[0],
-          med[5], med[5] / med[0], same[1] ? "y" : "N", same[2] ? "y" : "N",
-          same[3] ? "y" : "N", same[4] ? "y" : "N", same[5] ? "y" : "N");
+          med[5], med[5] / med[0], med[6], med[6] / med[0], med[7],
+          med[7] / med[0], same[1] ? "y" : "N", same[2] ? "y" : "N",
+          same[3] ? "y" : "N", same[4] ? "y" : "N", same[5] ? "y" : "N",
+          same[6] ? "y" : "N", same[7] ? "y" : "N");
       for (int r = 1; r < kRoutes; ++r) {
         all_same[r] = all_same[r] && same[r];
         if (tokens == 1)
@@ -619,8 +666,8 @@ int main(int argc, char** argv) {
     CheckHip(hipFree(pack), "hipFree");
     CheckHip(hipFree(bf), "hipFree");
   }
-  const char* names[kRoutes] = {"plain",     "packed", "local",
-                                "shift",     "bf16",   "bf16local"};
+  const char* names[kRoutes] = {"plain", "packed",    "local",       "shift",
+                                "bf16",  "bf16local", "load64shift", "load64"};
   bool ok = round_trips;
   for (int r = 1; r < kRoutes; ++r) {
     std::printf("summary %s R %.4f R8 %.4f identical %s\n", names[r],
