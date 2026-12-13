@@ -395,6 +395,8 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       kv.data = static_cast<std::uint8_t*>(kv.data) +
                 std::size_t{2} * heads.AttentionQDim() * layout.RowBytes();
       kv.rows = 2 * heads.AttentionKvDim();
+      // The packed copy is of the whole tensor; a row slice reads the F16 rows.
+      kv.packed = nullptr;
       if (!DenseBatch(kv, base.mixed, base.qg, rows, error) ||
           !DenseBatch(l.indexer_k, base.mixed, base.ik, rows, error))
         return false;

@@ -242,6 +242,11 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     return true;
   }
   if (!MatrixRows(n_tokens)) {
+    // An F16 projection with a packed copy (GUFO_F16_PACKED_DECODE): the same
+    // products in the same order from fewer bytes.
+    if (w.packed != nullptr &&
+        SmallGemmPacked(w.packed, x, out, n_tokens, w.rows, w.cols, stream_))
+      return true;
     SmallGemm(w.data, SmallType(w.type), x, out, n_tokens, w.rows, w.cols,
               stream_);
     return true;

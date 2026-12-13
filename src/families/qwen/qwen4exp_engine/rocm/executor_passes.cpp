@@ -2575,6 +2575,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     kv.data = static_cast<std::uint8_t*>(kv.data) +
               std::size_t{2} * heads.AttentionQDim() * layout.RowBytes();
     kv.rows = 2 * heads.AttentionKvDim();
+    // The packed copy is of the whole tensor; a row slice reads the F16 rows.
+    kv.packed = nullptr;
     if (!DenseBatch(kv, s_.mixed, s_.qg, n, error_msg) ||
         !PrepareAttention(s_.qg, kv.rows, nullptr, l.attn_k_norm.f32(), nullptr,
                           nullptr, attn.k_cache, attn.v_cache, n, 0,

@@ -433,6 +433,14 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
 void SmallGemm(const void* w, WeightType type, const float* x, float* out,
                std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
                hipStream_t stream);
+/// SmallGemm over F16 weights in their packed form (f16_pack.hpp): `packed`
+/// holds the m packed rows of k weights and then the raw blocks. The output
+/// is SmallGemm's on the F16 rows, bit for bit, at every token count. Returns
+/// false and launches nothing unless k is whole four-step passes and the
+/// operands are 16-byte aligned; the caller then takes SmallGemm.
+bool SmallGemmPacked(const void* packed, const float* x, float* out,
+                     std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
+                     hipStream_t stream);
 /// SmallGemm of two projections of one input in one launch: a [m_a][k] to
 /// out_a and b [m_b][k] to out_b, each the same as its own SmallGemm. One
 /// F16 token row only; returns false (launching nothing) otherwise.

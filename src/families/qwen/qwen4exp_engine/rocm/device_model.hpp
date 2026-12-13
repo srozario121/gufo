@@ -35,6 +35,10 @@ struct DeviceTensor {
   /// Uploader::HalfProjection): the dense F16 WMMA routes take it as they
   /// take Q8_0 weights, with F16 rows in place of the decoded codes.
   bool f16_projection{false};
+  /// The F16 rows again in their packed form (f16_pack.hpp), which the
+  /// decode-width projection reads in their place; null unless
+  /// GUFO_F16_PACKED_DECODE=1 and the rows pack.
+  const void* packed{nullptr};
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
   [[nodiscard]] const float* f32() const noexcept {

@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/families/qwen/qwen4exp_engine/f16_pack.hpp"
 #include "src/families/qwen/qwen4exp_engine/head_trim.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
@@ -476,11 +477,30 @@ struct Uploader {
       FailAllocation((*parts.begin())->name, size + kTailMargin);
       return d;
     }
+    // GUFO_F16_PACKED_DECODE=1: a packed copy of the rows for the
+    // decode-width projection (f16_pack.hpp). Its size depends on the shape
+    // only, so the measuring walk counts it too.
+    const std::optional<bool> pack_switch = F16PackedDecodeFromEnvironment();
+    if (!pack_switch) {
+      Fail(std::string(kF16PackedDecodeEnv) + " must be unset, \"0\" or \"1\"");
+      return d;
+    }
+    const bool pack = *pack_switch && cols % (32 * 4 * 4) == 0;
+    const std::size_t packed_size = pack ? PackedF16Bytes(rows, cols) : 0;
+    void* packed_ptr = nullptr;
+    if (pack && Allocate(&packed_ptr, packed_size + kTailMargin) != hipSuccess) {
+      FailAllocation((*parts.begin())->name, packed_size + kTailMargin);
+      return d;
+    }
     if (Measuring()) {
       return d;
     }
     allocations.push_back(ptr);
     bytes += size + kTailMargin;
+    if (pack) {
+      allocations.push_back(packed_ptr);
+      bytes += packed_size + kTailMargin;
+    }
     std::vector<_Float16> host(rows * cols);
     std::size_t offset = 0;
     for (const TensorRef* t : parts) {
@@ -525,6 +545,26 @@ struct Uploader {
             hipSuccess) {
       Fail("upload failed for " + std::string((*parts.begin())->name));
       return d;
+    }
+    if (pack) {
+      // Rows whose blocks do not fit the reserve stay unpacked (the copy is
+      // allocated but not read); the F16 rows are the fallback either way.
+      std::vector<std::uint8_t> packed(packed_size);
+      static_assert(sizeof(_Float16) == sizeof(std::uint16_t));
+      const auto used = PackF16Rows(
+          reinterpret_cast<const std::uint16_t*>(host.data()), rows, cols,
+          packed.data());
+      if (used) {
+        if (hipMemcpy(packed_ptr, packed.data(), packed_size,
+                      hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemset(static_cast<std::uint8_t*>(packed_ptr) + packed_size, 0,
+                      kTailMargin) != hipSuccess) {
+          Fail("packed upload failed for " +
+               std::string((*parts.begin())->name));
+          return d;
+        }
+        d.packed = packed_ptr;
+      }
     }
     d.data = ptr;
     d.type = core::GgmlType::kF16;

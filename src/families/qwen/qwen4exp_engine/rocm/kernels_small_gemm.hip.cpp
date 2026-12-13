@@ -50,6 +50,43 @@ __global__ void SmallGemmPairKernel(const void* a, const void* b,
   }
 }
 
+/// SmallGemmKernel over packed F16 rows (f16_pack.hpp).
+template<unsigned tokens, bool grouped, unsigned kSteps>
+__global__ void SmallGemmPackedKernel(const std::uint8_t* packed,
+                                      const float* x, float* out,
+                                      std::uint32_t m, std::uint32_t k) {
+  if constexpr (grouped) {
+    x += std::size_t{blockIdx.y} * tokens * k;
+    out += std::size_t{blockIdx.y} * tokens * m;
+  }
+  const std::uint32_t lane = threadIdx.x % warpSize;
+  const std::uint32_t row =
+      blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+  if (row >= m) {
+    return;
+  }
+  SmallGemmRowPacked<tokens, kSteps>(packed, x, out, m, k, row, lane);
+}
+
+/// The step counts LaunchSmallGemm gives F16 rows of whole passes: sixteen
+/// at one token on 2048+ rows of whole sixteen-step passes, else four.
+template<unsigned tokens>
+void LaunchSmallGemmPacked(const std::uint8_t* packed, const float* x,
+                           float* out, std::uint32_t m, std::uint32_t k,
+                           hipStream_t stream) {
+  const dim3 grid((m + kSmallGemmRows - 1) / kSmallGemmRows);
+  const dim3 block(kSmallGemmRows * 32);
+  if constexpr (tokens == 1) {
+    if (m >= 2048 && k % (32 * 4 * 16) == 0) {
+      hipLaunchKernelGGL((SmallGemmPackedKernel<tokens, false, 16>), grid,
+                         block, 0, stream, packed, x, out, m, k);
+      return;
+    }
+  }
+  hipLaunchKernelGGL((SmallGemmPackedKernel<tokens, false, 4>), grid, block, 0,
+                     stream, packed, x, out, m, k);
+}
+
 template<WeightType type, unsigned tokens>
 void LaunchSmallGemm(const void* w, const float* x, float* out, std::uint32_t m,
                      std::uint32_t k, hipStream_t stream) {
@@ -150,6 +187,58 @@ bool SmallGemmPair(const void* a, const void* b, WeightType type,
                      dim3((m_a + m_b + kSmallGemmRows - 1) / kSmallGemmRows),
                      dim3(kSmallGemmRows * 32), 0, stream, a, b, x, out_a,
                      out_b, m_a, m_b, k);
+  return true;
+}
+
+bool SmallGemmPacked(const void* packed, const float* x, float* out,
+                     std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
+                     hipStream_t stream) {
+  const bool aligned = (reinterpret_cast<std::uintptr_t>(packed) |
+                        reinterpret_cast<std::uintptr_t>(x)) %
+                           16 ==
+                       0;
+  if (!aligned || k % (32 * 4 * 4) != 0 || n_tokens == 0)
+    return false;
+  const auto* w = static_cast<const std::uint8_t*>(packed);
+  std::uint32_t tokens = n_tokens;
+  if (tokens > 8) {
+    const auto groups = tokens / 8;
+    hipLaunchKernelGGL((SmallGemmPackedKernel<8, true, 4>),
+                       dim3((m + kSmallGemmRows - 1) / kSmallGemmRows, groups),
+                       dim3(kSmallGemmRows * 32), 0, stream, w, x, out, m, k);
+    const auto consumed = groups * 8;
+    x += std::size_t{consumed} * k;
+    out += std::size_t{consumed} * m;
+    tokens -= consumed;
+    if (tokens == 0)
+      return true;
+  }
+  switch (tokens) {
+    case 1:
+      LaunchSmallGemmPacked<1>(w, x, out, m, k, stream);
+      break;
+    case 2:
+      LaunchSmallGemmPacked<2>(w, x, out, m, k, stream);
+      break;
+    case 3:
+      LaunchSmallGemmPacked<3>(w, x, out, m, k, stream);
+      break;
+    case 4:
+      LaunchSmallGemmPacked<4>(w, x, out, m, k, stream);
+      break;
+    case 5:
+      LaunchSmallGemmPacked<5>(w, x, out, m, k, stream);
+      break;
+    case 6:
+      LaunchSmallGemmPacked<6>(w, x, out, m, k, stream);
+      break;
+    case 7:
+      LaunchSmallGemmPacked<7>(w, x, out, m, k, stream);
+      break;
+    default:
+      LaunchSmallGemmPacked<8>(w, x, out, m, k, stream);
+      break;
+  }
   return true;
 }
 

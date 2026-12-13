@@ -37,6 +37,7 @@
 #include <string>
 #include <vector>
 
+#include "src/families/qwen/qwen4exp_engine/f16_pack.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
 
@@ -522,7 +523,7 @@ float Median(std::vector<float> v) {
   return v[v.size() / 2];
 }
 
-constexpr int kRoutes = 7;
+constexpr int kRoutes = 5;
 
 struct Shape {
   const char* name;
@@ -582,7 +583,22 @@ int main(int argc, char** argv) {
     const std::size_t slots = std::max<std::size_t>(4, pool_bytes / plain_slot);
     auto* plain = static_cast<std::uint8_t*>(Alloc(slots * plain_slot));
     auto* pack = static_cast<std::uint8_t*>(Alloc(slots * packed_slot));
+    // The engine's packed copy of the same rows (f16_pack.hpp), as the
+    // upload makes it.
+    namespace m4 = gufo::models::qwen4exp;
+    std::vector<std::uint8_t> engine_packed(m4::PackedF16Bytes(s.m, s.k));
+    static_assert(sizeof(_Float16) == sizeof(std::uint16_t));
+    const auto engine_raw = m4::PackF16Rows(
+        reinterpret_cast<const std::uint16_t*>(host.data()), s.m, s.k,
+        engine_packed.data());
+    if (!engine_raw)
+      throw std::runtime_error("the bench rows did not pack");
+    const std::size_t epack_slot = (engine_packed.size() + 15) / 16 * 16;
+    auto* epack = static_cast<std::uint8_t*>(Alloc(slots * epack_slot));
     for (std::size_t i = 0; i < slots; ++i) {
+      CheckHip(hipMemcpy(epack + i * epack_slot, engine_packed.data(),
+                         engine_packed.size(), hipMemcpyHostToDevice),
+               "upload engine packed");
 
       CheckHip(hipMemcpy(plain + i * plain_slot, host.data(), plain_bytes,
                          hipMemcpyHostToDevice),
@@ -624,10 +640,8 @@ int main(int argc, char** argv) {
                "upload x");
       const std::size_t out_bytes = std::size_t{tokens} * s.m * 4;
       // Routes: 0 the engine's F16 kernel (the reference), 1 packed, 2 this
-      // body on F16 (control), 3 this body on F16 with shifts, 4 this body with
-      // 16 steps of weight loads at every token count and the activations
-      // read at use, on F16 with shifts, 5 the same with the conversion, 6 the
-      // same on the packed rows.
+      // body on F16 (control), 3 this body on F16 with shifts, 4 the engine's
+      // packed route (SmallGemmPacked) on the engine's packed copy.
       float* out[kRoutes];
       std::vector<std::uint8_t> got[kRoutes];
       std::vector<float> ms[kRoutes];
@@ -662,20 +676,9 @@ int main(int argc, char** argv) {
               case 3:
                 q::LocalGemm(2, f16, x, out[r], tokens, s.m, s.k, nullptr);
                 break;
-              case 4:
-                q::WideGemm(2, f16, nullptr, x, out[r], tokens, s.m, s.k,
-                            nullptr);
-                break;
-              case 5:
-                q::WideGemm(1, f16, nullptr, x, out[r], tokens, s.m, s.k,
-                            nullptr);
-                break;
               default:
-                q::WideGemm(
-                    0, rows,
-                    reinterpret_cast<const std::uint16_t*>(
-                        static_cast<const void*>(rows + packed_rows_slot)),
-                    x, out[r], tokens, s.m, s.k, nullptr);
+                q::SmallGemmPacked(epack + slot * epack_slot, x, out[r], tokens,
+                                   s.m, s.k, nullptr);
                 break;
             }
           }
@@ -702,16 +705,12 @@ int main(int argc, char** argv) {
         med[r] = Median(ms[r]);
       std::printf(
           "row %s tokens %u plain_ms %.4f packed_ratio %.4f local_ratio %.4f "
-          "shift_ratio %.4f wideshift_ms %.4f wideshift_ratio %.4f "
-          "widehalf_ratio %.4f widepacked_ms %.4f widepacked_ratio %.4f "
-          "plain_gbps %.1f wideshift_gbps %.1f widepacked_gbps %.1f identical "
-          "%s%s%s%s%s%s\n",
+          "shift_ratio %.4f enginepacked_ms %.4f enginepacked_ratio %.4f "
+          "plain_gbps %.1f enginepacked_gbps %.1f identical %s%s%s%s\n",
           s.name, tokens, med[0], med[1] / med[0], med[2] / med[0],
-          med[3] / med[0], med[4], med[4] / med[0], med[5] / med[0], med[6],
-          med[6] / med[0], plain_bytes / 1e6 / med[0],
-          plain_bytes / 1e6 / med[4], (packed_bytes + raw_bytes) / 1e6 / med[6],
-          same[1] ? "y" : "N", same[2] ? "y" : "N", same[3] ? "y" : "N",
-          same[4] ? "y" : "N", same[5] ? "y" : "N", same[6] ? "y" : "N");
+          med[3] / med[0], med[4], med[4] / med[0], plain_bytes / 1e6 / med[0],
+          engine_packed.size() / 1e6 / med[4], same[1] ? "y" : "N",
+          same[2] ? "y" : "N", same[3] ? "y" : "N", same[4] ? "y" : "N");
       for (int r = 1; r < kRoutes; ++r) {
         all_same[r] = all_same[r] && same[r];
         if (tokens == 1)
@@ -727,9 +726,10 @@ int main(int argc, char** argv) {
     }
     CheckHip(hipFree(plain), "hipFree");
     CheckHip(hipFree(pack), "hipFree");
+    CheckHip(hipFree(epack), "hipFree");
   }
-  const char* names[kRoutes] = {"plain",     "packed",   "local",     "shift",
-                                "wideshift", "widehalf", "widepacked"};
+  const char* names[kRoutes] = {"plain", "packed", "local", "shift",
+                                "enginepacked"};
   bool ok = round_trips;
   for (int r = 1; r < kRoutes; ++r) {
     std::printf("summary %s R %.4f R24 %.4f R8 %.4f identical %s\n", names[r],

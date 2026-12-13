@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "src/families/qwen/qwen4exp_engine/f16_pack.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 
@@ -488,6 +489,94 @@ __device__ __forceinline__ void SmallGemmRow(const void* w, const float* x,
           dot += wv[st][r] * xv[st][j][r];
         }
         acc[j] = Materialize(acc[j] + dot);
+      }
+    }
+  }
+#pragma unroll
+  for (unsigned j = 0; j < tokens; ++j) {
+    const float total = WaveSum(acc[j]);
+    if (lane == 0) {
+      out[static_cast<std::size_t>(j) * m + row] = total;
+    }
+  }
+}
+
+/// SmallGemmRow's whole-pass path for an F16 row in its packed form
+/// (f16_pack.hpp): `packed` holds m packed rows of k weights and then the raw
+/// blocks. The lane-to-element mapping, the products and the accumulation
+/// order are SmallGemmRow's, and each rebuilt weight is the float its F16
+/// value widens to, so the output is the F16 row's. Every load of a pass of
+/// kSteps steps is issued before any is used; the rare raw block is read
+/// again where it is used, so no load waits on a branch.
+template<unsigned tokens, unsigned kSteps>
+__device__ __forceinline__ void SmallGemmRowPacked(const std::uint8_t* packed,
+                                                   const float* x, float* out,
+                                                   std::uint32_t m,
+                                                   std::uint32_t k,
+                                                   std::uint32_t row,
+                                                   std::uint32_t lane) {
+  const std::size_t row_bytes = models::qwen4exp::PackedF16RowBytes(k);
+  const std::uint8_t* sm = packed + row_bytes * row;
+  const std::uint8_t* nib = sm + k;
+  const std::uint8_t* base = nib + k / 2;
+  const std::uint8_t* raw = packed + row_bytes * m;
+  const std::uint32_t stride = warpSize * 4;
+  float acc[tokens] = {};
+  for (std::uint32_t i_base = lane * 4; i_base < k; i_base += stride * kSteps) {
+    std::uint32_t s4[kSteps];
+    std::uint32_t o4[kSteps];
+    std::uint32_t bb[kSteps];
+    float xv[kSteps][tokens][4];
+#pragma unroll
+    for (unsigned st = 0; st < kSteps; ++st) {
+      const std::uint32_t i0 = i_base + st * stride;
+      s4[st] = reinterpret_cast<const std::uint32_t*>(
+          static_cast<const void*>(sm))[i0 / 4];
+      o4[st] = reinterpret_cast<const std::uint16_t*>(
+          static_cast<const void*>(nib))[i0 / 4];
+      bb[st] = base[i0 / 32];
+#pragma unroll
+      for (unsigned j = 0; j < tokens; ++j) {
+        const float4 x4 = reinterpret_cast<const float4*>(
+            x + static_cast<std::size_t>(j) * k)[i0 / 4];
+        xv[st][j][0] = x4.x;
+        xv[st][j][1] = x4.y;
+        xv[st][j][2] = x4.z;
+        xv[st][j][3] = x4.w;
+      }
+    }
+#pragma unroll
+    for (unsigned st = 0; st < kSteps; ++st) {
+      float wv[4];
+#pragma unroll
+      for (unsigned r = 0; r < 4; ++r) {
+        const std::uint32_t s = (s4[st] >> (8 * r)) & 0xFFU;
+        const std::uint32_t o = (o4[st] >> (4 * r)) & 0xFU;
+        const std::uint32_t sign = (s & 0x80U) << 24;
+        const std::uint32_t bits =
+            sign | ((bb[st] - o) << 23) | ((s & 0x7FU) << 16);
+        wv[r] = __uint_as_float(o == 15U ? sign : bits);
+      }
+      if (__builtin_expect(bb[st] == models::qwen4exp::kPackedF16RawBase, 0)) {
+        const std::uint32_t i0 = i_base + st * stride;
+        const std::uint32_t index = reinterpret_cast<const std::uint32_t*>(
+            static_cast<const void*>(sm))[(i0 & ~31U) / 4];
+        const ushort4 h4 = reinterpret_cast<const ushort4*>(
+            static_cast<const void*>(raw))[std::size_t{index} * 8 +
+                                           (i0 & 31U) / 4];
+        wv[0] = __half2float(__ushort_as_half(h4.x));
+        wv[1] = __half2float(__ushort_as_half(h4.y));
+        wv[2] = __half2float(__ushort_as_half(h4.z));
+        wv[3] = __half2float(__ushort_as_half(h4.w));
+      }
+#pragma unroll
+      for (unsigned j = 0; j < tokens; ++j) {
+        float a = acc[j];
+#pragma unroll
+        for (unsigned r = 0; r < 4; ++r) {
+          a = __builtin_fmaf(wv[r], xv[st][j][r], a);
+        }
+        acc[j] = Materialize(a);
       }
     }
   }
