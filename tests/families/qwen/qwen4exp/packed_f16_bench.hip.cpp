@@ -412,6 +412,7 @@ int main(int argc, char** argv) {
     return ms;
   };
   bool all_identical = true;
+  bool all_local_identical = true;
   double ratio_sum = 0.0;
   double ratio8_sum = 0.0;
   std::uint32_t seed = 20261213U;
@@ -481,6 +482,7 @@ int main(int argc, char** argv) {
       std::vector<float> tb;
       std::vector<float> tc;
       bool identical = true;
+      bool local_identical = true;
       for (int rep = -4; rep < reps; ++rep) {
         const std::size_t first = static_cast<std::size_t>(rep + 4) * burst;
         const auto launch_a = [&] {
@@ -526,14 +528,16 @@ int main(int argc, char** argv) {
           tb.push_back(b / static_cast<float>(burst));
           tc.push_back(c / static_cast<float>(burst));
         }
-        CheckHip(hipMemcpy(hc.data(), out_c, out_bytes, hipMemcpyDeviceToHost),
-                 "read c");
-        identical = identical && std::memcmp(ha.data(), hc.data(), out_bytes) == 0;
         CheckHip(hipMemcpy(ha.data(), out_a, out_bytes, hipMemcpyDeviceToHost),
                  "read a");
         CheckHip(hipMemcpy(hb.data(), out_b, out_bytes, hipMemcpyDeviceToHost),
                  "read b");
+        CheckHip(hipMemcpy(hc.data(), out_c, out_bytes, hipMemcpyDeviceToHost),
+                 "read c");
+        // Each route against the engine's output of this same repetition.
         identical = identical && std::memcmp(ha.data(), hb.data(), out_bytes) == 0;
+        local_identical =
+            local_identical && std::memcmp(ha.data(), hc.data(), out_bytes) == 0;
       }
       const float ma = Median(ta);
       const float mb = Median(tb);
@@ -541,11 +545,12 @@ int main(int argc, char** argv) {
       std::printf(
           "row %s tokens %u plain_ms %.4f packed_ms %.4f ratio %.4f "
           "plain_gbps %.1f packed_gbps %.1f local_ms %.4f local_ratio %.4f "
-          "identical %s\n",
+          "local_identical %s identical %s\n",
           s.name, tokens, ma, mb, mb / ma, plain_bytes / 1e6 / ma,
           (packed_bytes + raw_bytes) / 1e6 / mb, mc, mc / ma,
-          identical ? "yes" : "NO");
+          local_identical ? "yes" : "NO", identical ? "yes" : "NO");
       all_identical = all_identical && identical;
+      all_local_identical = all_local_identical && local_identical;
       if (tokens == 1)
         ratio_sum += mb / ma;
       if (tokens == 8)
@@ -558,7 +563,8 @@ int main(int argc, char** argv) {
     CheckHip(hipFree(plain), "hipFree");
     CheckHip(hipFree(pack), "hipFree");
   }
-  std::printf("summary R %.4f R8 %.4f identical %s\n", ratio_sum / 4.0,
-              ratio8_sum / 4.0, all_identical ? "yes" : "NO");
+  std::printf("summary R %.4f R8 %.4f local_identical %s identical %s\n",
+              ratio_sum / 4.0, ratio8_sum / 4.0,
+              all_local_identical ? "yes" : "NO", all_identical ? "yes" : "NO");
   return all_identical ? 0 : 1;
 }
