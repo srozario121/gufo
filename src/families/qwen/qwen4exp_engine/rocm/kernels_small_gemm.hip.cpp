@@ -15,6 +15,9 @@ namespace {
 
 /// -1 until first read; then 0 or 1 (GUFO_F16_SHIFT_DECODE or the override).
 std::atomic<int> f16_shift_decode{-1};
+/// Launches of the packed and of the shifted decode projections (diagnostic).
+std::atomic<std::uint64_t> packed_launches{0};
+std::atomic<std::uint64_t> shift_launches{0};
 
 /// One wave per weight row, kSmallGemmRows rows per block: the row is read
 /// once (four consecutive elements per lane per step) while up to eight
@@ -209,6 +212,7 @@ bool SmallGemmPair(const void* a, const void* b, WeightType type,
       k % (32 * 4 * 4) != 0)
     return false;
   if (F16ShiftDecode()) {
+    shift_launches.fetch_add(1, std::memory_order_relaxed);
     hipLaunchKernelGGL((SmallGemmPairKernel<WeightType::kF16Shift, 1, true>),
                        dim3((m_a + m_b + kSmallGemmRows - 1) / kSmallGemmRows),
                        dim3(kSmallGemmRows * 32), 0, stream, a, b, x, out_a,
@@ -220,6 +224,15 @@ bool SmallGemmPair(const void* a, const void* b, WeightType type,
                      dim3(kSmallGemmRows * 32), 0, stream, a, b, x, out_a,
                      out_b, m_a, m_b, k);
   return true;
+}
+
+F16DecodeLaunches F16DecodeLaunchCounts() {
+  return {packed_launches.load(std::memory_order_relaxed),
+          shift_launches.load(std::memory_order_relaxed)};
+}
+
+void CountF16ShiftLaunch() {
+  shift_launches.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool F16ShiftDecode() {
@@ -247,6 +260,7 @@ bool SmallGemmPairPacked(const void* a, const void* b, const float* x,
                        0;
   if (n_tokens != 1 || !aligned || k % (32 * 4 * 4) != 0)
     return false;
+  packed_launches.fetch_add(1, std::memory_order_relaxed);
   hipLaunchKernelGGL(SmallGemmPairPackedKernel,
                      dim3((m_a + m_b + kSmallGemmRows - 1) / kSmallGemmRows),
                      dim3(kSmallGemmRows * 32), 0, stream,
@@ -266,6 +280,7 @@ bool SmallGemmPacked(const void* packed, const float* x, float* out,
   if (!aligned || k % (32 * 4 * 4) != 0 || n_tokens == 0)
     return false;
   const auto* w = static_cast<const std::uint8_t*>(packed);
+  packed_launches.fetch_add(1, std::memory_order_relaxed);
   std::uint32_t tokens = n_tokens;
   if (tokens > 8) {
     const auto groups = tokens / 8;
@@ -319,9 +334,11 @@ void SmallGemm(const void* w, WeightType type, const float* x, float* out,
       return SmallGemmForType<WeightType::kBF16>(w, x, out, n_tokens, m, k,
                                                  stream);
     case WeightType::kF16:
-      if (F16ShiftDecode())
+      if (F16ShiftDecode()) {
+        shift_launches.fetch_add(1, std::memory_order_relaxed);
         return SmallGemmForType<WeightType::kF16Shift>(w, x, out, n_tokens, m,
                                                        k, stream);
+      }
       return SmallGemmForType<WeightType::kF16>(w, x, out, n_tokens, m, k,
                                                 stream);
     case WeightType::kF16Shift:

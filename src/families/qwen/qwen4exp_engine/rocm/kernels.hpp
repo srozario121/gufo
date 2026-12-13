@@ -441,6 +441,14 @@ void SmallGemm(const void* w, WeightType type, const float* x, float* out,
 /// environment at first use. SetF16ShiftDecode overrides it (tests).
 [[nodiscard]] bool F16ShiftDecode();
 void SetF16ShiftDecode(bool on);
+/// How many decode projections this process launched on packed rows and
+/// with shifted F16 rows (diagnostic: shows the switches reached a launch).
+struct F16DecodeLaunches {
+  std::uint64_t packed;
+  std::uint64_t shift;
+};
+[[nodiscard]] F16DecodeLaunches F16DecodeLaunchCounts();
+void CountF16ShiftLaunch();
 /// SmallGemmPair over two packed F16 projections (f16_pack.hpp): the same
 /// output as SmallGemmPair on their F16 rows. Returns false and launches
 /// nothing unless it is one decode row of whole four-step passes.

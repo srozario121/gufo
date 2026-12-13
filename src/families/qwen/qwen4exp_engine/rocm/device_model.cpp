@@ -14,6 +14,7 @@
 #include <gufo/ext/platform/prefault.hpp>
 #include <initializer_list>
 #include <iomanip>
+#include <iostream>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -79,6 +80,11 @@ struct Uploader {
   std::uint64_t measured{0};
   /// Mapped GGUF regions indexed by `shard_base + t.shard`.
   std::span<const core::GgufMappedRegion> shards{};
+  /// GUFO_F16_PACKED_DECODE: projections that got a packed copy, its bytes,
+  /// and projections that stayed unpacked (width or raw reserve).
+  std::size_t packed_tensors{0};
+  std::size_t packed_bytes{0};
+  std::size_t unpacked_tensors{0};
 
   [[nodiscard]] bool Measuring() const noexcept { return weights == nullptr; }
 
@@ -564,7 +570,13 @@ struct Uploader {
           return d;
         }
         d.packed = packed_ptr;
+        ++packed_tensors;
+        packed_bytes += packed_size;
+      } else {
+        ++unpacked_tensors;
       }
+    } else if (*pack_switch) {
+      ++unpacked_tensors;
     }
     d.data = ptr;
     d.type = core::GgmlType::kF16;
@@ -1332,6 +1344,14 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     }
     if (!duplicate)
       platform::ReleaseMappedPages(shards[i].data, shards[i].size);
+  }
+  // The one startup line that shows the F16 decode switches took effect.
+  if (*F16PackedDecodeFromEnvironment() || *F16ShiftDecodeFromEnvironment()) {
+    std::cerr << "f16 decode switches: packed="
+              << (*F16PackedDecodeFromEnvironment() ? 1 : 0) << " ("
+              << up.packed_tensors << " projections, " << up.packed_bytes
+              << " bytes; " << up.unpacked_tensors << " left unpacked) shift="
+              << (*F16ShiftDecodeFromEnvironment() ? 1 : 0) << "\n";
   }
   return m;
 }

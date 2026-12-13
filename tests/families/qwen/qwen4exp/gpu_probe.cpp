@@ -651,6 +651,10 @@ int main(int argc, char** argv) {
     }
     std::printf("decode steps %zu after %zu prompt tokens\n", steps,
                 tokens.size());
+    const auto launches = q::rocm::F16DecodeLaunchCounts();
+    std::printf("f16 decode launches: packed %llu shift %llu\n",
+                static_cast<unsigned long long>(launches.packed),
+                static_cast<unsigned long long>(launches.shift));
     return 0;
   }
   if (dump.is_open()) {
