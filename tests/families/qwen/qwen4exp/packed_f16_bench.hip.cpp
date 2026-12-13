@@ -60,6 +60,9 @@ constexpr std::size_t PackedRowBytes(std::size_t k) {
 /// from the F16 bits with shifts (a subnormal takes the conversion); kBf16
 /// reads plain BF16 bytes (a shift). kHalf64Shift and kHalf64 are kHalfShift
 /// and kHalf with the step's four F16 values read as one 64-bit load.
+/// kLateX: the activations are read where they are used and not with the
+/// weights, so a pass can keep kSteps weight loads in flight at any token
+/// count without holding kSteps x tokens activation vectors.
 /// Every load of a pass of kSteps steps is issued before any is used; the
 /// rare raw block is read again where it is used, so no load waits on a
 /// branch.
@@ -72,7 +75,7 @@ enum Mode : int {
   kHalf64 = 5,
 };
 
-template<int kMode, unsigned tokens, unsigned kSteps>
+template<int kMode, unsigned tokens, unsigned kSteps, bool kLateX = false>
 __global__ void PackedGemmKernel(const std::uint8_t* w, const std::uint16_t* raw,
                                  const float* x, float* out, std::uint32_t m,
                                  std::uint32_t k) {
@@ -94,7 +97,7 @@ __global__ void PackedGemmKernel(const std::uint8_t* w, const std::uint16_t* raw
     std::uint32_t bb[kSteps];
     ushort4 h4[kSteps];
     std::uint64_t v8[kSteps];
-    float xv[kSteps][tokens][4];
+    float xv[kLateX ? 1 : kSteps][tokens][4];
 #pragma unroll
     for (unsigned st = 0; st < kSteps; ++st) {
       const std::uint32_t i0 = i_base + st * stride;
@@ -111,18 +114,33 @@ __global__ void PackedGemmKernel(const std::uint8_t* w, const std::uint16_t* raw
         h4[st] = reinterpret_cast<const ushort4*>(
             static_cast<const void*>(sm))[i0 / 4];
       }
+      if constexpr (!kLateX) {
 #pragma unroll
-      for (unsigned j = 0; j < tokens; ++j) {
-        const float4 x4 = reinterpret_cast<const float4*>(
-            x + static_cast<std::size_t>(j) * k)[i0 / 4];
-        xv[st][j][0] = x4.x;
-        xv[st][j][1] = x4.y;
-        xv[st][j][2] = x4.z;
-        xv[st][j][3] = x4.w;
+        for (unsigned j = 0; j < tokens; ++j) {
+          const float4 x4 = reinterpret_cast<const float4*>(
+              x + static_cast<std::size_t>(j) * k)[i0 / 4];
+          xv[st][j][0] = x4.x;
+          xv[st][j][1] = x4.y;
+          xv[st][j][2] = x4.z;
+          xv[st][j][3] = x4.w;
+        }
       }
     }
 #pragma unroll
     for (unsigned st = 0; st < kSteps; ++st) {
+      const unsigned xs = kLateX ? 0 : st;
+      if constexpr (kLateX) {
+        const std::uint32_t i0 = i_base + st * stride;
+#pragma unroll
+        for (unsigned j = 0; j < tokens; ++j) {
+          const float4 x4 = reinterpret_cast<const float4*>(
+              x + static_cast<std::size_t>(j) * k)[i0 / 4];
+          xv[0][j][0] = x4.x;
+          xv[0][j][1] = x4.y;
+          xv[0][j][2] = x4.z;
+          xv[0][j][3] = x4.w;
+        }
+      }
       float wv[4];
       if constexpr (kMode == kPacked) {
 #pragma unroll
@@ -200,7 +218,7 @@ __global__ void PackedGemmKernel(const std::uint8_t* w, const std::uint16_t* raw
         float a = acc[j];
 #pragma unroll
         for (unsigned r = 0; r < 4; ++r) {
-          a = __builtin_fmaf(wv[r], xv[st][j][r], a);
+          a = __builtin_fmaf(wv[r], xv[xs][j][r], a);
         }
         acc[j] = Materialize(a);
       }
@@ -271,6 +289,55 @@ void LaunchLocal(const std::uint8_t* w, const std::uint16_t* raw,
       return;
     default:
       throw std::logic_error("packed projection bench takes 1, 2, 4 or 8 rows");
+  }
+}
+
+/// Sixteen steps of weight loads in flight at every token count, the
+/// activations read at use.
+template<int kMode>
+void LaunchWide(const std::uint8_t* w, const std::uint16_t* raw, const float* x,
+                float* out, std::uint32_t tokens, std::uint32_t m,
+                std::uint32_t k, hipStream_t stream) {
+  const dim3 grid((m + kRowsPerBlock - 1) / kRowsPerBlock);
+  const dim3 block(kRowsPerBlock * 32);
+  if (k % (32 * 4 * 16) != 0) {
+    throw std::logic_error("wide projection needs whole sixteen-step passes");
+  }
+  switch (tokens) {
+    case 1:
+      hipLaunchKernelGGL((PackedGemmKernel<kMode, 1, 16, true>), grid, block, 0,
+                         stream, w, raw, x, out, m, k);
+      return;
+    case 2:
+      hipLaunchKernelGGL((PackedGemmKernel<kMode, 2, 16, true>), grid, block, 0,
+                         stream, w, raw, x, out, m, k);
+      return;
+    case 4:
+      hipLaunchKernelGGL((PackedGemmKernel<kMode, 4, 16, true>), grid, block, 0,
+                         stream, w, raw, x, out, m, k);
+      return;
+    case 8:
+      hipLaunchKernelGGL((PackedGemmKernel<kMode, 8, 16, true>), grid, block, 0,
+                         stream, w, raw, x, out, m, k);
+      return;
+    default:
+      throw std::logic_error("wide projection bench takes 1, 2, 4 or 8 rows");
+  }
+}
+
+/// mode: kHalfShift, kHalf (plain F16 rows) or kPacked (packed rows and raw).
+void WideGemm(int mode, const std::uint8_t* w, const std::uint16_t* raw,
+              const float* x, float* out, std::uint32_t tokens, std::uint32_t m,
+              std::uint32_t k, hipStream_t stream) {
+  switch (mode) {
+    case kPacked:
+      return LaunchWide<kPacked>(w, raw, x, out, tokens, m, k, stream);
+    case kHalf:
+      return LaunchWide<kHalf>(w, nullptr, x, out, tokens, m, k, stream);
+    case kHalfShift:
+      return LaunchWide<kHalfShift>(w, nullptr, x, out, tokens, m, k, stream);
+    default:
+      throw std::logic_error("unknown wide projection mode");
   }
 }
 
@@ -455,7 +522,7 @@ float Median(std::vector<float> v) {
   return v[v.size() / 2];
 }
 
-constexpr int kRoutes = 8;
+constexpr int kRoutes = 7;
 
 struct Shape {
   const char* name;
@@ -495,6 +562,7 @@ int main(int argc, char** argv) {
   bool all_same[kRoutes];
   double sum1[kRoutes] = {};
   double sum8[kRoutes] = {};
+  double sum24[kRoutes] = {};
   for (bool& v : all_same)
     v = true;
   std::uint32_t seed = 20261213U;
@@ -514,16 +582,8 @@ int main(int argc, char** argv) {
     const std::size_t slots = std::max<std::size_t>(4, pool_bytes / plain_slot);
     auto* plain = static_cast<std::uint8_t*>(Alloc(slots * plain_slot));
     auto* pack = static_cast<std::uint8_t*>(Alloc(slots * packed_slot));
-    // The same values as BF16 (exact: an F16 value that came from a BF16 one).
-    std::vector<std::uint16_t> host_bf(count);
-    for (std::size_t i = 0; i < count; ++i)
-      host_bf[i] = static_cast<std::uint16_t>(
-          std::bit_cast<std::uint32_t>(static_cast<float>(host[i])) >> 16);
-    auto* bf = static_cast<std::uint8_t*>(Alloc(slots * plain_slot));
     for (std::size_t i = 0; i < slots; ++i) {
-      CheckHip(hipMemcpy(bf + i * plain_slot, host_bf.data(), plain_bytes,
-                         hipMemcpyHostToDevice),
-               "upload bf16");
+
       CheckHip(hipMemcpy(plain + i * plain_slot, host.data(), plain_bytes,
                          hipMemcpyHostToDevice),
                "upload plain");
@@ -564,9 +624,10 @@ int main(int argc, char** argv) {
                "upload x");
       const std::size_t out_bytes = std::size_t{tokens} * s.m * 4;
       // Routes: 0 the engine's F16 kernel (the reference), 1 packed, 2 this
-      // body on F16 (control), 3 this body on F16 with shifts, 4 the engine's
-      // BF16 kernel, 5 this body on BF16, 6 this body on F16 with one 64-bit
-      // load per step and shifts, 7 the same load with the conversion.
+      // body on F16 (control), 3 this body on F16 with shifts, 4 this body with
+      // 16 steps of weight loads at every token count and the activations
+      // read at use, on F16 with shifts, 5 the same with the conversion, 6 the
+      // same on the packed rows.
       float* out[kRoutes];
       std::vector<std::uint8_t> got[kRoutes];
       std::vector<float> ms[kRoutes];
@@ -602,18 +663,19 @@ int main(int argc, char** argv) {
                 q::LocalGemm(2, f16, x, out[r], tokens, s.m, s.k, nullptr);
                 break;
               case 4:
-                q::SmallGemm(bf + slot * plain_slot, q::WeightType::kBF16, x,
-                             out[r], tokens, s.m, s.k, nullptr);
+                q::WideGemm(2, f16, nullptr, x, out[r], tokens, s.m, s.k,
+                            nullptr);
                 break;
               case 5:
-                q::LocalGemm(3, bf + slot * plain_slot, x, out[r], tokens, s.m,
-                             s.k, nullptr);
-                break;
-              case 6:
-                q::LocalGemm(4, f16, x, out[r], tokens, s.m, s.k, nullptr);
+                q::WideGemm(1, f16, nullptr, x, out[r], tokens, s.m, s.k,
+                            nullptr);
                 break;
               default:
-                q::LocalGemm(5, f16, x, out[r], tokens, s.m, s.k, nullptr);
+                q::WideGemm(
+                    0, rows,
+                    reinterpret_cast<const std::uint16_t*>(
+                        static_cast<const void*>(rows + packed_rows_slot)),
+                    x, out[r], tokens, s.m, s.k, nullptr);
                 break;
             }
           }
@@ -639,24 +701,25 @@ int main(int argc, char** argv) {
       for (int r = 0; r < kRoutes; ++r)
         med[r] = Median(ms[r]);
       std::printf(
-          "row %s tokens %u plain_ms %.4f packed_ms %.4f ratio %.4f "
-          "plain_gbps %.1f packed_gbps %.1f local_ratio %.4f shift_ms %.4f "
-          "shift_ratio %.4f bf16_ms %.4f bf16_ratio %.4f bf16local_ms %.4f "
-          "bf16local_ratio %.4f load64shift_ms %.4f load64shift_ratio %.4f "
-          "load64_ms %.4f load64_ratio %.4f identical %s%s%s%s%s%s%s\n",
-          s.name, tokens, med[0], med[1], med[1] / med[0],
-          plain_bytes / 1e6 / med[0], (packed_bytes + raw_bytes) / 1e6 / med[1],
-          med[2] / med[0], med[3], med[3] / med[0], med[4], med[4] / med[0],
-          med[5], med[5] / med[0], med[6], med[6] / med[0], med[7],
-          med[7] / med[0], same[1] ? "y" : "N", same[2] ? "y" : "N",
-          same[3] ? "y" : "N", same[4] ? "y" : "N", same[5] ? "y" : "N",
-          same[6] ? "y" : "N", same[7] ? "y" : "N");
+          "row %s tokens %u plain_ms %.4f packed_ratio %.4f local_ratio %.4f "
+          "shift_ratio %.4f wideshift_ms %.4f wideshift_ratio %.4f "
+          "widehalf_ratio %.4f widepacked_ms %.4f widepacked_ratio %.4f "
+          "plain_gbps %.1f wideshift_gbps %.1f widepacked_gbps %.1f identical "
+          "%s%s%s%s%s%s\n",
+          s.name, tokens, med[0], med[1] / med[0], med[2] / med[0],
+          med[3] / med[0], med[4], med[4] / med[0], med[5] / med[0], med[6],
+          med[6] / med[0], plain_bytes / 1e6 / med[0],
+          plain_bytes / 1e6 / med[4], (packed_bytes + raw_bytes) / 1e6 / med[6],
+          same[1] ? "y" : "N", same[2] ? "y" : "N", same[3] ? "y" : "N",
+          same[4] ? "y" : "N", same[5] ? "y" : "N", same[6] ? "y" : "N");
       for (int r = 1; r < kRoutes; ++r) {
         all_same[r] = all_same[r] && same[r];
         if (tokens == 1)
           sum1[r] += med[r] / med[0];
         if (tokens == 8)
           sum8[r] += med[r] / med[0];
+        if (tokens == 2 || tokens == 4)
+          sum24[r] += med[r] / med[0];
       }
       CheckHip(hipFree(x), "hipFree");
       for (int r = 0; r < kRoutes; ++r)
@@ -664,14 +727,14 @@ int main(int argc, char** argv) {
     }
     CheckHip(hipFree(plain), "hipFree");
     CheckHip(hipFree(pack), "hipFree");
-    CheckHip(hipFree(bf), "hipFree");
   }
-  const char* names[kRoutes] = {"plain", "packed",    "local",       "shift",
-                                "bf16",  "bf16local", "load64shift", "load64"};
+  const char* names[kRoutes] = {"plain",     "packed",   "local",     "shift",
+                                "wideshift", "widehalf", "widepacked"};
   bool ok = round_trips;
   for (int r = 1; r < kRoutes; ++r) {
-    std::printf("summary %s R %.4f R8 %.4f identical %s\n", names[r],
-                sum1[r] / 4.0, sum8[r] / 4.0, all_same[r] ? "yes" : "NO");
+    std::printf("summary %s R %.4f R24 %.4f R8 %.4f identical %s\n", names[r],
+                sum1[r] / 4.0, sum24[r] / 8.0, sum8[r] / 4.0,
+                all_same[r] ? "yes" : "NO");
     ok = ok && all_same[r];
   }
   return ok ? 0 : 1;
