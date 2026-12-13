@@ -16,6 +16,7 @@
 // Independent predictor oracle: --mtp-model MTP.gguf --mtp-audit
 // MTP cost calibration: --mtp-model MTP.gguf --cost-audit C (0 = all)
 //                      [--depth N] (default: 0, 4096, 32768)
+// --decode-switches: honour GUFO_DISABLE_DECODE_GRAPHS and its siblings.
 // Matched-token decode: --prompt-file P --decode-file C --dump rows.bin
 //                       [--decode-ids ids.bin] (prefill P, then feed C's
 //                       tokens one at a time; row i predicts the token
@@ -113,6 +114,7 @@ int main(int argc, char** argv) {
   bool mtp_audit = false;
   bool reference = false;
   bool cost_audit = false;
+  bool decode_switches = false;
   bool sampled_head = false;
   std::vector<std::uint32_t> cost_concurrencies;
   std::optional<std::uint32_t> cost_depth;
@@ -132,6 +134,8 @@ int main(int argc, char** argv) {
       mtp_audit = true;
     } else if (arg == "--sampled-head") {
       sampled_head = true;
+    } else if (arg == "--decode-switches") {
+      decode_switches = true;
     } else if (arg == "--cost-audit") {
       cost_audit = true;
       const auto value = next();
@@ -349,6 +353,9 @@ int main(int argc, char** argv) {
   q::rocm::Executor::Options options;
   options.max_batch = batch;
   options.max_context = context;
+  // --decode-switches: read GUFO_DISABLE_DECODE_* (decode_switches.hpp), so a
+  // matched-token decode can run every pass eagerly.
+  options.decode_switches = decode_switches;
   options.max_logit_rows =
       !nll_path.empty() || !kld_base.empty()
           ? batch
