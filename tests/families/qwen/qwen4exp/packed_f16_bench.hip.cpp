@@ -15,6 +15,8 @@
 // packed_f16_bench [reps] [pool_mb] [burst]
 //
 // One line per shape and token count: the median launch time of each route
+// (the engine's kernel, the packed one, and as a control this file's row
+// body on the plain bytes)
 // over a weight pool larger than the last-level cache, their ratio, the read
 // rate of each on its own bytes, and whether every output matched bytewise.
 // A timed sample is a burst of launches on consecutive pool slots (a single
@@ -48,10 +50,14 @@ constexpr std::size_t PackedRowBytes(std::size_t k) {
   return k + k / 2 + k / 32;
 }
 
-/// SmallGemmRow's whole-pass path for F16 weights with the four weights of a
-/// step rebuilt from the packed row: the same lane-to-element mapping, the
-/// same products and the same accumulation order.
-template<unsigned tokens, unsigned kSteps>
+/// SmallGemmRow's whole-pass path for F16 weights: the same lane-to-element
+/// mapping, the same products and the same accumulation order. kPacked: the
+/// four weights of a step are rebuilt from the packed row; otherwise they are
+/// the plain F16 row's (the control: this body on the engine's own bytes).
+/// Every load of a pass of kSteps steps is issued before any is used; the
+/// rare raw block is read again where it is used, so no load waits on a
+/// branch.
+template<bool kPacked, unsigned tokens, unsigned kSteps>
 __global__ void PackedGemmKernel(const std::uint8_t* w, const std::uint16_t* raw,
                                  const float* x, float* out, std::uint32_t m,
                                  std::uint32_t k) {
@@ -61,42 +67,30 @@ __global__ void PackedGemmKernel(const std::uint8_t* w, const std::uint16_t* raw
   if (row >= m) {
     return;
   }
-  const std::uint8_t* sm = w + PackedRowBytes(k) * row;
+  const std::uint8_t* sm =
+      w + (kPacked ? PackedRowBytes(k) : std::size_t{k} * 2) * row;
   const std::uint8_t* nib = sm + k;
   const std::uint8_t* base = nib + k / 2;
   const std::uint32_t stride = warpSize * 4;
   float acc[tokens] = {};
   for (std::uint32_t i_base = lane * 4; i_base < k; i_base += stride * kSteps) {
-    float wv[kSteps][4];
+    std::uint32_t s4[kSteps];
+    std::uint32_t o4[kSteps];
+    std::uint32_t bb[kSteps];
+    ushort4 h4[kSteps];
     float xv[kSteps][tokens][4];
 #pragma unroll
     for (unsigned st = 0; st < kSteps; ++st) {
       const std::uint32_t i0 = i_base + st * stride;
-      const std::uint32_t s4 = reinterpret_cast<const std::uint32_t*>(
-          static_cast<const void*>(sm))[i0 / 4];
-      const std::uint32_t o4 = reinterpret_cast<const std::uint16_t*>(
-          static_cast<const void*>(nib))[i0 / 4];
-      const std::uint32_t b = base[i0 / 32];
-      if (b == kRawBase) {
-        const std::uint32_t index = reinterpret_cast<const std::uint32_t*>(
-            static_cast<const void*>(sm))[(i0 & ~31U) / 4];
-        const ushort4 h4 = reinterpret_cast<const ushort4*>(
-            static_cast<const void*>(raw))[std::size_t{index} * 8 +
-                                           (i0 & 31U) / 4];
-        wv[st][0] = __half2float(__ushort_as_half(h4.x));
-        wv[st][1] = __half2float(__ushort_as_half(h4.y));
-        wv[st][2] = __half2float(__ushort_as_half(h4.z));
-        wv[st][3] = __half2float(__ushort_as_half(h4.w));
+      if constexpr (kPacked) {
+        s4[st] = reinterpret_cast<const std::uint32_t*>(
+            static_cast<const void*>(sm))[i0 / 4];
+        o4[st] = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const void*>(nib))[i0 / 4];
+        bb[st] = base[i0 / 32];
       } else {
-#pragma unroll
-        for (unsigned r = 0; r < 4; ++r) {
-          const std::uint32_t s = (s4 >> (8 * r)) & 0xFFU;
-          const std::uint32_t o = (o4 >> (4 * r)) & 0xFU;
-          const std::uint32_t sign = (s & 0x80U) << 24;
-          const std::uint32_t bits =
-              sign | ((b - o) << 23) | ((s & 0x7FU) << 16);
-          wv[st][r] = __uint_as_float(o == 15U ? sign : bits);
-        }
+        h4[st] = reinterpret_cast<const ushort4*>(
+            static_cast<const void*>(sm))[i0 / 4];
       }
 #pragma unroll
       for (unsigned j = 0; j < tokens; ++j) {
@@ -110,12 +104,41 @@ __global__ void PackedGemmKernel(const std::uint8_t* w, const std::uint16_t* raw
     }
 #pragma unroll
     for (unsigned st = 0; st < kSteps; ++st) {
+      float wv[4];
+      if constexpr (kPacked) {
+#pragma unroll
+        for (unsigned r = 0; r < 4; ++r) {
+          const std::uint32_t s = (s4[st] >> (8 * r)) & 0xFFU;
+          const std::uint32_t o = (o4[st] >> (4 * r)) & 0xFU;
+          const std::uint32_t sign = (s & 0x80U) << 24;
+          const std::uint32_t bits =
+              sign | ((bb[st] - o) << 23) | ((s & 0x7FU) << 16);
+          wv[r] = __uint_as_float(o == 15U ? sign : bits);
+        }
+        if (__builtin_expect(bb[st] == kRawBase, 0)) {
+          const std::uint32_t i0 = i_base + st * stride;
+          const std::uint32_t index = reinterpret_cast<const std::uint32_t*>(
+              static_cast<const void*>(sm))[(i0 & ~31U) / 4];
+          h4[st] = reinterpret_cast<const ushort4*>(
+              static_cast<const void*>(raw))[std::size_t{index} * 8 +
+                                             (i0 & 31U) / 4];
+          wv[0] = __half2float(__ushort_as_half(h4[st].x));
+          wv[1] = __half2float(__ushort_as_half(h4[st].y));
+          wv[2] = __half2float(__ushort_as_half(h4[st].z));
+          wv[3] = __half2float(__ushort_as_half(h4[st].w));
+        }
+      } else {
+        wv[0] = __half2float(__ushort_as_half(h4[st].x));
+        wv[1] = __half2float(__ushort_as_half(h4[st].y));
+        wv[2] = __half2float(__ushort_as_half(h4[st].z));
+        wv[3] = __half2float(__ushort_as_half(h4[st].w));
+      }
 #pragma unroll
       for (unsigned j = 0; j < tokens; ++j) {
         float a = acc[j];
 #pragma unroll
         for (unsigned r = 0; r < 4; ++r) {
-          a = __builtin_fmaf(wv[st][r], xv[st][j][r], a);
+          a = __builtin_fmaf(wv[r], xv[st][j][r], a);
         }
         acc[j] = Materialize(a);
       }
@@ -149,11 +172,13 @@ __global__ void ReadKernel(const std::uint8_t* p, std::size_t bytes,
 
 }  // namespace
 
-/// The launch SmallGemm makes for F16 weights of whole passes, on the
-/// packed row: sixteen steps in flight at one token on 2048+ rows, else four.
-void PackedGemm(const std::uint8_t* w, const std::uint16_t* raw, const float* x,
-                float* out, std::uint32_t tokens, std::uint32_t m,
-                std::uint32_t k, hipStream_t stream) {
+/// The launch SmallGemm makes for F16 weights of whole passes: sixteen steps
+/// in flight at one token on 2048+ rows, else four. `packed` reads the packed
+/// row (and `raw`); otherwise `w` is the plain F16 row.
+template<bool kPacked>
+void LaunchLocal(const std::uint8_t* w, const std::uint16_t* raw,
+                 const float* x, float* out, std::uint32_t tokens,
+                 std::uint32_t m, std::uint32_t k, hipStream_t stream) {
   const dim3 grid((m + kRowsPerBlock - 1) / kRowsPerBlock);
   const dim3 block(kRowsPerBlock * 32);
   const bool wide = tokens == 1 && m >= 2048 && k % (32 * 4 * 16) == 0;
@@ -161,30 +186,43 @@ void PackedGemm(const std::uint8_t* w, const std::uint16_t* raw, const float* x,
     throw std::logic_error("packed projection needs whole four-step passes");
   }
   if (wide) {
-    hipLaunchKernelGGL((PackedGemmKernel<1, 16>), grid, block, 0, stream, w,
-                       raw, x, out, m, k);
+    hipLaunchKernelGGL((PackedGemmKernel<kPacked, 1, 16>), grid, block, 0,
+                       stream, w, raw, x, out, m, k);
     return;
   }
   switch (tokens) {
     case 1:
-      hipLaunchKernelGGL((PackedGemmKernel<1, 4>), grid, block, 0, stream, w,
-                         raw, x, out, m, k);
+      hipLaunchKernelGGL((PackedGemmKernel<kPacked, 1, 4>), grid, block, 0,
+                         stream, w, raw, x, out, m, k);
       return;
     case 2:
-      hipLaunchKernelGGL((PackedGemmKernel<2, 4>), grid, block, 0, stream, w,
-                         raw, x, out, m, k);
+      hipLaunchKernelGGL((PackedGemmKernel<kPacked, 2, 4>), grid, block, 0,
+                         stream, w, raw, x, out, m, k);
       return;
     case 4:
-      hipLaunchKernelGGL((PackedGemmKernel<4, 4>), grid, block, 0, stream, w,
-                         raw, x, out, m, k);
+      hipLaunchKernelGGL((PackedGemmKernel<kPacked, 4, 4>), grid, block, 0,
+                         stream, w, raw, x, out, m, k);
       return;
     case 8:
-      hipLaunchKernelGGL((PackedGemmKernel<8, 4>), grid, block, 0, stream, w,
-                         raw, x, out, m, k);
+      hipLaunchKernelGGL((PackedGemmKernel<kPacked, 8, 4>), grid, block, 0,
+                         stream, w, raw, x, out, m, k);
       return;
     default:
       throw std::logic_error("packed projection bench takes 1, 2, 4 or 8 rows");
   }
+}
+
+void PackedGemm(const std::uint8_t* w, const std::uint16_t* raw, const float* x,
+                float* out, std::uint32_t tokens, std::uint32_t m,
+                std::uint32_t k, hipStream_t stream) {
+  LaunchLocal<true>(w, raw, x, out, tokens, m, k, stream);
+}
+
+/// The control: the plain F16 row through this file's row body.
+void LocalGemm(const std::uint8_t* w, const float* x, float* out,
+               std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
+               hipStream_t stream) {
+  LaunchLocal<false>(w, nullptr, x, out, tokens, m, k, stream);
 }
 
 void ReadBytes(const void* p, std::size_t bytes, std::uint32_t* out,
@@ -375,6 +413,7 @@ int main(int argc, char** argv) {
   };
   bool all_identical = true;
   double ratio_sum = 0.0;
+  double ratio8_sum = 0.0;
   std::uint32_t seed = 20261213U;
   for (const Shape& s : shapes) {
     const std::size_t count = std::size_t{s.m} * s.k;
@@ -434,10 +473,13 @@ int main(int argc, char** argv) {
       const std::size_t out_bytes = std::size_t{tokens} * s.m * 4;
       auto* out_a = static_cast<float*>(Alloc(out_bytes));
       auto* out_b = static_cast<float*>(Alloc(out_bytes));
+      auto* out_c = static_cast<float*>(Alloc(out_bytes));
       std::vector<std::uint8_t> ha(out_bytes);
       std::vector<std::uint8_t> hb(out_bytes);
+      std::vector<std::uint8_t> hc(out_bytes);
       std::vector<float> ta;
       std::vector<float> tb;
+      std::vector<float> tc;
       bool identical = true;
       for (int rep = -4; rep < reps; ++rep) {
         const std::size_t first = static_cast<std::size_t>(rep + 4) * burst;
@@ -457,8 +499,9 @@ int main(int argc, char** argv) {
                           x, out_b, tokens, s.m, s.k, nullptr);
           }
         };
-        // Alternate which route goes first; each reads slots last touched a
-        // whole pool ago.
+        // Alternate which of the plain and packed routes goes first; each
+        // reads slots last touched a whole pool ago. The control reads the
+        // plain slots again on its own, later pool position.
         float a = 0.0F;
         float b = 0.0F;
         if (rep % 2 == 0) {
@@ -468,10 +511,24 @@ int main(int argc, char** argv) {
           b = timed(launch_b);
           a = timed(launch_a);
         }
+        float c = 0.0F;
+        {
+          c = timed([&] {
+            for (std::size_t i = 0; i < burst; ++i) {
+              const std::size_t slot = (first + slots / 2 + i) % slots;
+              q::LocalGemm(plain + slot * plain_slot, x, out_c, tokens, s.m,
+                           s.k, nullptr);
+            }
+          });
+        }
         if (rep >= 0) {
           ta.push_back(a / static_cast<float>(burst));
           tb.push_back(b / static_cast<float>(burst));
+          tc.push_back(c / static_cast<float>(burst));
         }
+        CheckHip(hipMemcpy(hc.data(), out_c, out_bytes, hipMemcpyDeviceToHost),
+                 "read c");
+        identical = identical && std::memcmp(ha.data(), hc.data(), out_bytes) == 0;
         CheckHip(hipMemcpy(ha.data(), out_a, out_bytes, hipMemcpyDeviceToHost),
                  "read a");
         CheckHip(hipMemcpy(hb.data(), out_b, out_bytes, hipMemcpyDeviceToHost),
@@ -480,22 +537,28 @@ int main(int argc, char** argv) {
       }
       const float ma = Median(ta);
       const float mb = Median(tb);
+      const float mc = Median(tc);
       std::printf(
           "row %s tokens %u plain_ms %.4f packed_ms %.4f ratio %.4f "
-          "plain_gbps %.1f packed_gbps %.1f identical %s\n",
+          "plain_gbps %.1f packed_gbps %.1f local_ms %.4f local_ratio %.4f "
+          "identical %s\n",
           s.name, tokens, ma, mb, mb / ma, plain_bytes / 1e6 / ma,
-          (packed_bytes + raw_bytes) / 1e6 / mb, identical ? "yes" : "NO");
+          (packed_bytes + raw_bytes) / 1e6 / mb, mc, mc / ma,
+          identical ? "yes" : "NO");
       all_identical = all_identical && identical;
       if (tokens == 1)
         ratio_sum += mb / ma;
+      if (tokens == 8)
+        ratio8_sum += mb / ma;
       CheckHip(hipFree(x), "hipFree");
       CheckHip(hipFree(out_a), "hipFree");
       CheckHip(hipFree(out_b), "hipFree");
+      CheckHip(hipFree(out_c), "hipFree");
     }
     CheckHip(hipFree(plain), "hipFree");
     CheckHip(hipFree(pack), "hipFree");
   }
-  std::printf("summary R %.4f identical %s\n", ratio_sum / 4.0,
-              all_identical ? "yes" : "NO");
+  std::printf("summary R %.4f R8 %.4f identical %s\n", ratio_sum / 4.0,
+              ratio8_sum / 4.0, all_identical ? "yes" : "NO");
   return all_identical ? 0 : 1;
 }
