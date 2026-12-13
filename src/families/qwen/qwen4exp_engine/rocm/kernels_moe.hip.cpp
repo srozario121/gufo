@@ -761,6 +761,12 @@ bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
                                             stream);
       return true;
     case WeightType::kF16:
+      if (F16ShiftDecode()) {
+        RouterFusedForType<WeightType::kF16Shift>(w, x, logits, n_tokens, m, k,
+                                                  ids, weights, n_experts,
+                                                  top_k, state, stream);
+        return true;
+      }
       RouterFusedForType<WeightType::kF16>(w, x, logits, n_tokens, m, k, ids,
                                            weights, n_experts, top_k, state,
                                            stream);

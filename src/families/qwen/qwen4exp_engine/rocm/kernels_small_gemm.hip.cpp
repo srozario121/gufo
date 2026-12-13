@@ -1,3 +1,6 @@
+#include <atomic>
+
+#include "src/families/qwen/qwen4exp_engine/f16_pack.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
 
@@ -9,6 +12,9 @@
 namespace gufo::models::qwen4exp::rocm {
 
 namespace {
+
+/// -1 until first read; then 0 or 1 (GUFO_F16_SHIFT_DECODE or the override).
+std::atomic<int> f16_shift_decode{-1};
 
 /// One wave per weight row, kSmallGemmRows rows per block: the row is read
 /// once (four consecutive elements per lane per step) while up to eight
@@ -68,6 +74,23 @@ __global__ void SmallGemmPackedKernel(const std::uint8_t* packed,
   SmallGemmRowPacked<tokens, kSteps>(packed, x, out, m, k, row, lane);
 }
 
+/// SmallGemmPairKernel over two packed F16 projections: waves of the first
+/// m_a rows run the packed row of `a`, the others of `b`.
+__global__ void SmallGemmPairPackedKernel(const std::uint8_t* a,
+                                          const std::uint8_t* b, const float* x,
+                                          float* out_a, float* out_b,
+                                          std::uint32_t m_a, std::uint32_t m_b,
+                                          std::uint32_t k) {
+  const std::uint32_t lane = threadIdx.x % warpSize;
+  const std::uint32_t row =
+      blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+  if (row < m_a) {
+    SmallGemmRowPacked<1, 4>(a, x, out_a, m_a, k, row, lane);
+  } else if (row - m_a < m_b) {
+    SmallGemmRowPacked<1, 4>(b, x, out_b, m_b, k, row - m_a, lane);
+  }
+}
+
 /// The step counts LaunchSmallGemm gives F16 rows of whole passes: sixteen
 /// at one token on 2048+ rows of whole sixteen-step passes, else four.
 template<unsigned tokens>
@@ -98,7 +121,9 @@ void LaunchSmallGemm(const void* w, const float* x, float* out, std::uint32_t m,
                           reinterpret_cast<std::uintptr_t>(x)) %
                              16 ==
                          0;
-    if constexpr (type == WeightType::kF16 && tokens == 1) {
+    if constexpr ((type == WeightType::kF16 ||
+                   type == WeightType::kF16Shift) &&
+                  tokens == 1) {
       // F16 projections of 2048+ rows (BF16 ones uploaded as F16): a lane's
       // whole K stride in flight (2048: 16 loads; tg128 29.5 -> 31.9 tok/s
       // on UD-Q8_K_XL). Routers and gates stay below.
@@ -183,10 +208,51 @@ bool SmallGemmPair(const void* a, const void* b, WeightType type,
   if (type != WeightType::kF16 || n_tokens != 1 || !aligned ||
       k % (32 * 4 * 4) != 0)
     return false;
+  if (F16ShiftDecode()) {
+    hipLaunchKernelGGL((SmallGemmPairKernel<WeightType::kF16Shift, 1, true>),
+                       dim3((m_a + m_b + kSmallGemmRows - 1) / kSmallGemmRows),
+                       dim3(kSmallGemmRows * 32), 0, stream, a, b, x, out_a,
+                       out_b, m_a, m_b, k);
+    return true;
+  }
   hipLaunchKernelGGL((SmallGemmPairKernel<WeightType::kF16, 1, true>),
                      dim3((m_a + m_b + kSmallGemmRows - 1) / kSmallGemmRows),
                      dim3(kSmallGemmRows * 32), 0, stream, a, b, x, out_a,
                      out_b, m_a, m_b, k);
+  return true;
+}
+
+bool F16ShiftDecode() {
+  int state = f16_shift_decode.load(std::memory_order_relaxed);
+  if (state < 0) {
+    // A refused value reads as off here; the upload refuses it by name.
+    state = F16ShiftDecodeFromEnvironment().value_or(false) ? 1 : 0;
+    f16_shift_decode.store(state, std::memory_order_relaxed);
+  }
+  return state == 1;
+}
+
+void SetF16ShiftDecode(bool on) {
+  f16_shift_decode.store(on ? 1 : 0, std::memory_order_relaxed);
+}
+
+bool SmallGemmPairPacked(const void* a, const void* b, const float* x,
+                         float* out_a, float* out_b, std::uint32_t n_tokens,
+                         std::uint32_t m_a, std::uint32_t m_b, std::uint32_t k,
+                         hipStream_t stream) {
+  const bool aligned = (reinterpret_cast<std::uintptr_t>(a) |
+                        reinterpret_cast<std::uintptr_t>(b) |
+                        reinterpret_cast<std::uintptr_t>(x)) %
+                           16 ==
+                       0;
+  if (n_tokens != 1 || !aligned || k % (32 * 4 * 4) != 0)
+    return false;
+  hipLaunchKernelGGL(SmallGemmPairPackedKernel,
+                     dim3((m_a + m_b + kSmallGemmRows - 1) / kSmallGemmRows),
+                     dim3(kSmallGemmRows * 32), 0, stream,
+                     static_cast<const std::uint8_t*>(a),
+                     static_cast<const std::uint8_t*>(b), x, out_a, out_b, m_a,
+                     m_b, k);
   return true;
 }
 
@@ -253,8 +319,14 @@ void SmallGemm(const void* w, WeightType type, const float* x, float* out,
       return SmallGemmForType<WeightType::kBF16>(w, x, out, n_tokens, m, k,
                                                  stream);
     case WeightType::kF16:
+      if (F16ShiftDecode())
+        return SmallGemmForType<WeightType::kF16Shift>(w, x, out, n_tokens, m,
+                                                       k, stream);
       return SmallGemmForType<WeightType::kF16>(w, x, out, n_tokens, m, k,
                                                 stream);
+    case WeightType::kF16Shift:
+      return SmallGemmForType<WeightType::kF16Shift>(w, x, out, n_tokens, m, k,
+                                                     stream);
     default:
       throw std::logic_error("unsupported small projection format");
   }

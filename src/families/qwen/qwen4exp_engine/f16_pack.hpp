@@ -48,6 +48,27 @@ inline constexpr std::uint32_t kPackedF16RawBase = 255;
   return std::nullopt;
 }
 
+/// GUFO_F16_SHIFT_DECODE=1: the decode-width projections that read plain F16
+/// rows (SmallGemm, its shared-expert pair launch and the fused router)
+/// rebuild each float from the F16 bits with shifts in place of the
+/// conversion; a subnormal or non-finite value still takes the conversion.
+/// The float is the same, so the output does not change. Unset or "0", the
+/// same kernels launch as without it.
+inline constexpr const char* kF16ShiftDecodeEnv = "GUFO_F16_SHIFT_DECODE";
+
+/// Unset, empty or "0" is off and "1" is on; anything else is refused.
+[[nodiscard]] inline std::optional<bool> F16ShiftDecodeFromEnvironment() {
+  const char* value = std::getenv(kF16ShiftDecodeEnv);
+  if (value == nullptr)
+    return false;
+  const std::string_view text{value};
+  if (text.empty() || text == "0")
+    return false;
+  if (text == "1")
+    return true;
+  return std::nullopt;
+}
+
 /// Bytes of one packed row of k weights (k a multiple of 32).
 [[nodiscard]] constexpr std::size_t PackedF16RowBytes(std::size_t k) noexcept {
   return k + k / 2 + k / 32;

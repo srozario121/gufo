@@ -173,6 +173,7 @@ __device__ __forceinline__ float RowElement(const void* row, WeightType type,
     case WeightType::kBF16:
       return Bf16ToF32(static_cast<const std::uint16_t*>(row)[i]);
     case WeightType::kF16:
+    case WeightType::kF16Shift:
       return __half2float(static_cast<const __half*>(row)[i]);
     case WeightType::kQ8_0: {
       const auto* blk = static_cast<const std::uint8_t*>(row) + (i / 32) * 34;
@@ -192,6 +193,7 @@ __device__ __forceinline__ std::size_t RowBytes(WeightType type,
       return static_cast<std::size_t>(k) * 4;
     case WeightType::kBF16:
     case WeightType::kF16:
+    case WeightType::kF16Shift:
       return static_cast<std::size_t>(k) * 2;
     case WeightType::kQ8_0:
       return static_cast<std::size_t>(k / 32) * 34;
@@ -425,10 +427,33 @@ __device__ __forceinline__ void SmallGemmRow(const void* w, const float* x,
           wv[st][2] = w4.z;
           wv[st][3] = w4.w;
         } else {
-          static_assert(type == WeightType::kF16 || type == WeightType::kBF16);
+          static_assert(type == WeightType::kF16 ||
+                        type == WeightType::kBF16 ||
+                        type == WeightType::kF16Shift);
           const ushort4 h4 = reinterpret_cast<const ushort4*>(
               static_cast<const void*>(wrow))[i0 / 4];
-          if constexpr (type == WeightType::kBF16) {
+          if constexpr (type == WeightType::kF16Shift) {
+            // The float an F16 value widens to, from its bits: exponent
+            // rebased, mantissa shifted. A zero keeps its sign only; a
+            // subnormal or non-finite value takes the conversion.
+            const std::uint32_t h[4] = {h4.x, h4.y, h4.z, h4.w};
+            bool plain = true;
+#pragma unroll
+            for (unsigned r = 0; r < 4; ++r) {
+              const std::uint32_t e = (h[r] >> 10) & 0x1FU;
+              const std::uint32_t sign = (h[r] & 0x8000U) << 16;
+              const std::uint32_t bits =
+                  sign | ((e + 112U) << 23) | ((h[r] & 0x3FFU) << 13);
+              wv[st][r] = __uint_as_float((h[r] & 0x7FFFU) == 0 ? sign : bits);
+              plain = plain && ((e != 0 && e != 31U) || (h[r] & 0x7FFFU) == 0);
+            }
+            if (__builtin_expect(!plain, 0)) {
+              wv[st][0] = __half2float(__ushort_as_half(h4.x));
+              wv[st][1] = __half2float(__ushort_as_half(h4.y));
+              wv[st][2] = __half2float(__ushort_as_half(h4.z));
+              wv[st][3] = __half2float(__ushort_as_half(h4.w));
+            }
+          } else if constexpr (type == WeightType::kBF16) {
             wv[st][0] = Bf16ToF32(h4.x);
             wv[st][1] = Bf16ToF32(h4.y);
             wv[st][2] = Bf16ToF32(h4.z);

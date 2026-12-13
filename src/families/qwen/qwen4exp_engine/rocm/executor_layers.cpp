@@ -51,8 +51,13 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
   const bool paired =
       !MatrixRows(n_tokens) && gate.f16_projection && up.f16_projection &&
       gate.cols == up.cols &&
-      SmallGemmPair(gate.data, up.data, WeightType::kF16, x, out, s_.shexp_gate,
-                    n_tokens, gate.rows, up.rows, gate.cols, stream_);
+      ((gate.packed != nullptr && up.packed != nullptr &&
+        SmallGemmPairPacked(gate.packed, up.packed, x, out, s_.shexp_gate,
+                            n_tokens, gate.rows, up.rows, gate.cols,
+                            stream_)) ||
+       SmallGemmPair(gate.data, up.data, WeightType::kF16, x, out,
+                     s_.shexp_gate, n_tokens, gate.rows, up.rows, gate.cols,
+                     stream_));
   if (!paired && (!Dense(gate, x, out, n_tokens, error_msg) ||
                   !Dense(up, x, s_.shexp_gate, n_tokens, error_msg))) {
     return false;

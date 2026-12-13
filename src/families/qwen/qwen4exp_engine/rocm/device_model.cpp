@@ -1229,6 +1229,16 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     const ModelWeights& w, const MtpWeights* mtp,
     std::vector<core::GgufMappedRegion> shards, std::uint32_t shard_count,
     qx::WeightSource* source, std::string* error_msg) {
+  // A mistyped decode switch must not run silently as the control.
+  for (const auto& [name, value] :
+       {std::pair{kF16PackedDecodeEnv, F16PackedDecodeFromEnvironment()},
+        std::pair{kF16ShiftDecodeEnv, F16ShiftDecodeFromEnvironment()}}) {
+    if (!value) {
+      if (error_msg)
+        *error_msg = std::string(name) + " must be unset, \"0\" or \"1\"";
+      return nullptr;
+    }
+  }
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = w.config;
   m->trunk_heads_ = MixerHeads::All(w.config);

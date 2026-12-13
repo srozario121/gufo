@@ -100,6 +100,9 @@ enum class WeightType : std::uint32_t {
   kQ5_K = 13,
   kQ6_K = 14,
   kBF16 = 30,
+  /// F16 rows whose floats the kernel rebuilds with shifts: a launch choice
+  /// of the decode-width projections (F16ShiftDecode), not a GGUF type.
+  kF16Shift = 257,
 };
 
 /// Byte ranges a decode pass reads soon (weights): PrefetchRanges reads them
@@ -433,6 +436,18 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
 void SmallGemm(const void* w, WeightType type, const float* x, float* out,
                std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
                hipStream_t stream);
+/// Whether the decode-width projections over plain F16 rows rebuild their
+/// floats with shifts (GUFO_F16_SHIFT_DECODE, f16_pack.hpp), read from the
+/// environment at first use. SetF16ShiftDecode overrides it (tests).
+[[nodiscard]] bool F16ShiftDecode();
+void SetF16ShiftDecode(bool on);
+/// SmallGemmPair over two packed F16 projections (f16_pack.hpp): the same
+/// output as SmallGemmPair on their F16 rows. Returns false and launches
+/// nothing unless it is one decode row of whole four-step passes.
+bool SmallGemmPairPacked(const void* a, const void* b, const float* x,
+                         float* out_a, float* out_b, std::uint32_t n_tokens,
+                         std::uint32_t m_a, std::uint32_t m_b, std::uint32_t k,
+                         hipStream_t stream);
 /// SmallGemm over F16 weights in their packed form (f16_pack.hpp): `packed`
 /// holds the m packed rows of k weights and then the raw blocks. The output
 /// is SmallGemm's on the F16 rows, bit for bit, at every token count. Returns
