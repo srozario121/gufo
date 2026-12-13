@@ -297,6 +297,16 @@ target_link_libraries(qwen4exp_decode_attn_bench PRIVATE qwen4exp_test_hip)
 add_executable(qwen4exp_routed_gemm_bench EXCLUDE_FROM_ALL routed_gemm_bench.cpp)
 target_link_libraries(qwen4exp_routed_gemm_bench PRIVATE qwen4exp_test_hip)
 
+# The decode-width F16 projection against an exact packed form of the same
+# weights unpacked in registers (diagnostic). Its kernel shares the engine's
+# row body, so it takes the engine's HIP options.
+add_executable(qwen4exp_packed_f16_bench EXCLUDE_FROM_ALL packed_f16_bench.hip.cpp)
+set_source_files_properties(packed_f16_bench.hip.cpp PROPERTIES LANGUAGE HIP)
+target_include_directories(qwen4exp_packed_f16_bench PRIVATE ${PROJECT_SOURCE_DIR})
+target_compile_options(qwen4exp_packed_f16_bench PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-command-line-argument>)
+target_link_libraries(qwen4exp_packed_f16_bench PRIVATE qwen4exp_test_hip)
+
 
 # gpu_probe under each model's name: logits against the F32 oracle, MTP audits
 # and cost calibration, launched through the model's own Ops().
