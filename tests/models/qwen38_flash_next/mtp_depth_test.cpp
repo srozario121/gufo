@@ -138,9 +138,9 @@ void CheckWideCopyRollback() {
     // is a server exception without WideCopyAllowed.
     bool refused = false;
     for (std::uint32_t n = max_speculative + 1; n <= kWideRows; ++n)
-      refused = refused ||
-                !rocm::RollbackDepthAllowed(rocm::SpeculativeRollbackDepth(n),
-                                            max_speculative, 0);
+      refused =
+          refused || !rocm::RollbackDepthAllowed(
+                         rocm::SpeculativeRollbackDepth(n), max_speculative, 0);
     Require(refused == (limit < 7),
             "v0.41.0's wide copies should fail exactly below a limit of "
             "seven, not at limit " +
@@ -149,9 +149,9 @@ void CheckWideCopyRollback() {
     Require(rocm::WideCopyAllowed(max_speculative) == (limit >= 7),
             "wide verification allowed at the wrong limit " +
                 std::to_string(limit));
-    Require(!rocm::WideCopyAllowed(max_speculative) || !refused,
-            "a wide chain allowed but refused at limit " +
-                std::to_string(limit));
+    Require(
+        !rocm::WideCopyAllowed(max_speculative) || !refused,
+        "a wide chain allowed but refused at limit " + std::to_string(limit));
   }
   Require(rocm::SpeculativeRollbackDepth(0) == 0,
           "an empty pass asks for rollback rows");

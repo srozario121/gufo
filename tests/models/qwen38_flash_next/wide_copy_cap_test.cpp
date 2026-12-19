@@ -111,10 +111,10 @@ std::vector<Prompt> MakePrompts(const qfn::Model& model) {
                ": read the configuration file, check every key against the "
                "schema, record the line of each error, and continue with the "
                "next section without stopping.\n";
-  prompts[1].tokens = model.Tokenize(
-      "Here is a checklist.\n\n" + passage +
-      "\nRepeat the checklist above exactly, line by line.\n\n" +
-      passage.substr(0, 40));
+  prompts[1].tokens =
+      model.Tokenize("Here is a checklist.\n\n" + passage +
+                     "\nRepeat the checklist above exactly, line by line.\n\n" +
+                     passage.substr(0, 40));
   Require(!prompts[1].tokens.empty(), "empty passage prompt");
   return prompts;
 }
@@ -178,8 +178,8 @@ int main(int argc, char** argv) {
         reference.emplace_back();
         for (const auto& config : kGreedy) {
           ordinary.back().push_back(
-              Decode(*model, gufo::core::SessionMode::kAutoregressive,
-                     p.tokens, config, args.tokens));
+              Decode(*model, gufo::core::SessionMode::kAutoregressive, p.tokens,
+                     config, args.tokens));
           reference.back().push_back(
               Decode(*model, gufo::core::SessionMode::kSpeculative, p.tokens,
                      config, args.tokens));
@@ -231,9 +231,9 @@ int main(int argc, char** argv) {
           if (why.empty() && d_ref != got.tokens.size())
             why = "differs from limit 7 at " + std::to_string(d_ref);
           std::cout << "limit " << limit << ' ' << prompts[p].name << ' '
-                    << kConfigNames[c] << ": " << (why.empty() ? "PASS" : "FAIL")
-                    << " widest step " << got.widest << ", lookup accepted "
-                    << got.lookup_accepted
+                    << kConfigNames[c] << ": "
+                    << (why.empty() ? "PASS" : "FAIL") << " widest step "
+                    << got.widest << ", lookup accepted " << got.lookup_accepted
                     << (why.empty() ? "" : " -- " + why) << '\n';
           failures += why.empty() ? 0 : 1;
         }

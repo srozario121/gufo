@@ -59,8 +59,8 @@ static_assert(std::size(RollbackRows{}.rows) + 1 == 8,
   return max_speculative == kMaxRollbackRows + 1;
 }
 static_assert(WideCopyAllowed(kMaxRollbackRows + 1) &&
-              RollbackDepthAllowed(SpeculativeRollbackDepth(64),
-                                   kMaxRollbackRows + 1, 0),
+                  RollbackDepthAllowed(SpeculativeRollbackDepth(64),
+                                       kMaxRollbackRows + 1, 0),
               "a wide chain's first segment fits the eight-row verifier");
 
 }  // namespace gufo::models::qwen4exp::rocm
