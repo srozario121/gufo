@@ -121,6 +121,13 @@ if (ENGINE_ENABLE_HIP)
     depth_session_test.cpp)
   target_link_libraries(qwen38_flash_next_depth_session_test PRIVATE
     qwen38_flash_next_test_hip)
+  # Item 283: draft limits 1, 3, 4 and 6 decode copy-heavy prompts without a
+  # wide copy, exactly as ordinary decoding and limit 7 (needs the model
+  # files; run by hand, see the file's usage).
+  add_executable(qwen38_flash_next_wide_copy_cap_test EXCLUDE_FROM_ALL
+    wide_copy_cap_test.cpp)
+  target_link_libraries(qwen38_flash_next_wide_copy_cap_test PRIVATE
+    qwen38_flash_next_test_hip)
   # GUFO_DISABLE_DECODE_GRAPHS / GUFO_DISABLE_DECODE_OVERLAP leave decoding
   # exact at limits 7 and 14 (decode_switches.hpp). Built with
   # qwen38_flash_next_model_tests; needs the same model variables and is
@@ -142,6 +149,7 @@ if (ENGINE_ENABLE_HIP)
       qwen38_flash_next_layered_prefill_test
       qwen38_flash_next_stage_seam_test
       qwen38_flash_next_depth_session_test
+      qwen38_flash_next_wide_copy_cap_test
       qwen38_flash_next_decode_switch_session_test)
 
 endif()

@@ -112,6 +112,53 @@ void CheckRollbackRows() {
             << " slots at every limit; verifier width 8 rows past 7 drafts\n";
 }
 
+// Item 283: a wide chain (ForwardWide: a session's wide copy, or an MTP
+// chain past seven drafts) asks EnsureRollback for its first segment's seven
+// rows, which RollbackDepthAllowed grants only at the eight-row verifier.
+// v0.41.0 verified copies wide at every limit, so below a limit of seven a
+// copy grown to eight rows answered "invalid rollback allocation depth".
+// WideCopyAllowed keeps copies at the verifier width there; every limit of
+// seven or more keeps its wide copies, and every decision with them.
+void CheckWideCopyRollback() {
+  namespace rocm = qfn::rocm;
+  constexpr std::uint32_t kWideRows = 64;  // rocm::Executor::kWideRows
+  for (std::uint32_t limit = 1; limit <= qfn::kMaxMtpDraftTokens; ++limit) {
+    const auto max_speculative = qfn::MtpVerifierRows(limit);
+    // Every chain within the verifier width keeps v0.41.0's depth and fits.
+    for (std::uint32_t n = 1; n <= max_speculative; ++n) {
+      const auto depth = rocm::SpeculativeRollbackDepth(n);
+      Require(depth == std::min(n, 8U) - 1,
+              "a narrow pass's rollback depth moved at " + std::to_string(n) +
+                  " rows");
+      Require(rocm::RollbackDepthAllowed(depth, max_speculative, 0),
+              "a narrow pass of " + std::to_string(n) +
+                  " rows refused at limit " + std::to_string(limit));
+    }
+    // The wide chains v0.41.0 allowed at this limit: every one refused here
+    // is a server exception without WideCopyAllowed.
+    bool refused = false;
+    for (std::uint32_t n = max_speculative + 1; n <= kWideRows; ++n)
+      refused = refused ||
+                !rocm::RollbackDepthAllowed(rocm::SpeculativeRollbackDepth(n),
+                                            max_speculative, 0);
+    Require(refused == (limit < 7),
+            "v0.41.0's wide copies should fail exactly below a limit of "
+            "seven, not at limit " +
+                std::to_string(limit));
+    // The fix: wide chains only where every one of them fits.
+    Require(rocm::WideCopyAllowed(max_speculative) == (limit >= 7),
+            "wide verification allowed at the wrong limit " +
+                std::to_string(limit));
+    Require(!rocm::WideCopyAllowed(max_speculative) || !refused,
+            "a wide chain allowed but refused at limit " +
+                std::to_string(limit));
+  }
+  Require(rocm::SpeculativeRollbackDepth(0) == 0,
+          "an empty pass asks for rollback rows");
+  std::cout << "wide copies: refused below limit 7 (v0.41.0 failed there), "
+               "every wide chain fits at 7..14\n";
+}
+
 // PrepareDecode's chain rows (MtpChainRows): the verifier width at a limit of
 // seven or less and in every batched cycle; past seven, a session decoding
 // alone reaches limit + 1 rows within the budget and the wide width.
@@ -366,6 +413,7 @@ int main() {
   try {
     CheckConstants();
     CheckRollbackRows();
+    CheckWideCopyRollback();
     CheckChainRows();
     CheckLengthControllerAtSeven();
     CheckBatchControllerAtSeven();

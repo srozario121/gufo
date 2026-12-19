@@ -1,6 +1,7 @@
 #ifndef GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROLLBACK_ROWS_HPP_
 #define GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROLLBACK_ROWS_HPP_
 
+#include <algorithm>
 #include <cstdint>
 #include <iterator>
 
@@ -37,6 +38,30 @@ static_assert(std::size(RollbackRows{}.rows) + 1 == 8,
   return depth < max_speculative && depth <= std::size(RollbackRows{}.rows) &&
          pending_spec_tokens == 0;
 }
+
+/// The rollback rows a speculative pass of `rows` rows asks EnsureRollback
+/// for: one per proper prefix of its first eight-row segment (ForwardBatch,
+/// ForwardWide). Rows past the first segment roll back through
+/// executor-owned rows.
+[[nodiscard]] constexpr std::uint32_t SpeculativeRollbackDepth(
+    std::uint32_t rows) noexcept {
+  return rows == 0 ? 0 : std::min(rows, kMaxRollbackRows + 1) - 1;
+}
+
+/// Whether an executor of this verifier width may verify a chain wider than
+/// it (ForwardWide: a session's wide copy, or an MTP chain past seven
+/// drafts). A wide chain's first segment takes all seven rollback rows, which
+/// RollbackDepthAllowed grants only at the full eight-row verifier, so below
+/// a draft limit of seven (verifier width limit + 1) copies keep the verifier
+/// width.
+[[nodiscard]] constexpr bool WideCopyAllowed(
+    std::uint32_t max_speculative) noexcept {
+  return max_speculative == kMaxRollbackRows + 1;
+}
+static_assert(WideCopyAllowed(kMaxRollbackRows + 1) &&
+              RollbackDepthAllowed(SpeculativeRollbackDepth(64),
+                                   kMaxRollbackRows + 1, 0),
+              "a wide chain's first segment fits the eight-row verifier");
 
 }  // namespace gufo::models::qwen4exp::rocm
 
