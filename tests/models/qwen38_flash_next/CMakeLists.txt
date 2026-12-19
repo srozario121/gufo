@@ -121,7 +121,7 @@ if (ENGINE_ENABLE_HIP)
     depth_session_test.cpp)
   target_link_libraries(qwen38_flash_next_depth_session_test PRIVATE
     qwen38_flash_next_test_hip)
-  # Item 283: draft limits 1, 3, 4 and 6 decode copy-heavy prompts without a
+  # Item 283: draft limits 1, 2, 3, 4 and 6 decode copy-heavy prompts without a
   # wide copy, exactly as ordinary decoding and limit 7 (needs the model
   # files; run by hand, see the file's usage).
   add_executable(qwen38_flash_next_wide_copy_cap_test EXCLUDE_FROM_ALL
