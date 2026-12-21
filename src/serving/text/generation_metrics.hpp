@@ -5,12 +5,15 @@
 #include <array>
 #include <cstdint>
 #include <iomanip>
+#include <iterator>
 #include <mutex>
 #include <optional>
+#include <ostream>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "src/formats/json/cpp/json.hpp"
@@ -105,6 +108,16 @@ struct TextMetrics {
     }
   } prompt_state;
 
+  /// Plain runner counters (TextDecodeStep::counters) as
+  /// `gufo_<name>_total`, registered the first time a request reports one,
+  /// so none appear until a runner reports one.
+  struct RunnerCounters {
+    std::mutex mutex;
+    std::vector<std::pair<std::string, core::metrics::FloatCounter>> totals;
+  } runner_counters;
+
+  /// Adds one request's plain runner counter sums to their totals.
+  void AddRunnerCounters(const std::vector<ext::TextRunnerCounter>& counters);
 private:
   struct SlotFamilies {
     core::metrics::Family<core::metrics::Counter> prompt_tokens;
@@ -320,6 +333,71 @@ inline std::vector<SlotMetrics> TextMetrics::Slots(std::size_t count) {
   return {slots_.begin(), slots_.begin() + static_cast<std::ptrdiff_t>(count)};
 }
 
+inline void TextMetrics::AddRunnerCounters(
+    const std::vector<ext::TextRunnerCounter>& counters) {
+  if (counters.empty())
+    return;
+  const std::lock_guard lock(runner_counters.mutex);
+  for (const auto& counter : counters) {
+    if (!counter.rate_of.empty())
+      continue;
+    auto found = std::find_if(
+        runner_counters.totals.begin(), runner_counters.totals.end(),
+        [&](const auto& total) { return total.first == counter.name; });
+    if (found == runner_counters.totals.end()) {
+      runner_counters.totals.emplace_back(
+          counter.name, registry.Add<core::metrics::FloatCounter>(
+                            "gufo_" + counter.name + "_total",
+                            "Model-specific runner counter " + counter.name +
+                                ", summed over requests"));
+      found = std::prev(runner_counters.totals.end());
+    }
+    found->second.Add(counter.value);
+  }
+}
+
+/// Writes a runner counter: a whole number as an integer, anything else as
+/// the stream formats a double.
+inline void WriteRunnerCounter(std::ostream& out, double value) {
+  if (value >= 0.0 && value < 9007199254740992.0 &&
+      value == static_cast<double>(static_cast<std::uint64_t>(value))) {
+    out << static_cast<std::uint64_t>(value);
+  } else {
+    out << value;
+  }
+}
+
+/// The value a usage object reports for a runner counter: an integer for a
+/// whole number.
+inline json::Value RunnerCounterJson(double value) {
+  if (value >= 0.0 && value < 9007199254740992.0 &&
+      value == static_cast<double>(static_cast<std::uint64_t>(value)))
+    return json::Value(static_cast<std::size_t>(value));
+  return json::Value(value);
+}
+
+/// Model-specific counters (TextDecodeStep::counters) of one request, summed
+/// over its steps, as the members the usage `gufo` object adds: plain
+/// counters as reported, and a rate as its sum over the sum of the counter it
+/// names, left out while that sum is zero.
+inline json::Value RunnerCountersJson(
+    const std::vector<ext::TextRunnerCounter>& counters) {
+  json::Value out = json::Value::object();
+  for (const auto& counter : counters) {
+    if (counter.rate_of.empty()) {
+      out[counter.name] = RunnerCounterJson(counter.value);
+      continue;
+    }
+    const auto denominator =
+        std::find_if(counters.begin(), counters.end(), [&](const auto& c) {
+          return c.rate_of.empty() && c.name == counter.rate_of;
+        });
+    if (denominator != counters.end() && denominator->value > 0.0)
+      out[counter.name] = counter.value / denominator->value;
+  }
+  return out;
+}
+
 /// Never destroyed, so late updates during process shutdown stay valid.
 inline TextMetrics& Metrics() {
   static TextMetrics* const metrics = new TextMetrics;
@@ -357,6 +435,7 @@ inline void RecordRequestMetrics(const TextGenerationBackend::Result& result) {
   metrics.gen_seconds.Add(result.decode_ms / 1000.0);
   metrics.max_sequence_tokens.Observe(result.prompt_tokens +
                                       result.completion_tokens);
+  metrics.AddRunnerCounters(result.runner_counters);
   const double prompt_per_second = PrefillTokensPerSecond(result);
   const double tok_per_sec =
       (result.decode_ms > 0.0 && result.completion_tokens > 0)
@@ -423,6 +502,12 @@ inline std::string GenerationLogDetails(
   if (result.lookup_tokens > 0)
     out << " lookup_accepted=" << result.lookup_accepted_tokens
         << " lookup_proposed=" << result.lookup_tokens;
+  for (const auto& counter : result.runner_counters) {
+    if (!counter.rate_of.empty())
+      continue;
+    out << ' ' << counter.name << '=';
+    WriteRunnerCounter(out, counter.value);
+  }
   if (result.ngram_rows > 0)
     out << " ngram_rows=" << result.ngram_rows
         << " ngram_dedup_rows=" << result.ngram_dedup_rows

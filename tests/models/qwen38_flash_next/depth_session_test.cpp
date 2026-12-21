@@ -8,9 +8,13 @@
 // decoding and where they first diverged. Only limit 7 fails the run (it
 // must be exact); limits 8..14 are a recorded diagnostic.
 //
-// Usage: depth_session_test --model FIRST.gguf --mtp-model MTP.gguf
-//          [--record OUT.jsonl]
-// --record writes one JSON line per limit,
+// Usage: depth_session_test --model FIRST.gguf
+//          (--mtp-model MTP.gguf | --dflash-model DFLASH2.gguf)
+//          [--vocab-trim-set IDS] [--record OUT.jsonl]
+// --dflash-model runs the same checks on the DFlash2 drafter instead of MTP:
+// limit 7 (its block) must be exact, and 8..14 must be refused at load.
+// --vocab-trim-set runs the served head (configuration G: threshold 0.25,
+// discard-aware, skip-scored). --record writes one JSON line per limit,
 // prompt and config with the tokens, so the limit-7 tokens of this build can
 // be compared with the logging-only build's: this file uses only API that
 // build has too, and a build that refuses limits past seven records that.
@@ -50,14 +54,21 @@ constexpr std::uint32_t kFirstLimit = 7;
 constexpr std::uint32_t kLastLimit = 14;
 
 struct Args {
-  std::string model, mtp, record;
+  std::string model, mtp, dflash, trim, record;
 };
 
 qfn::ModelOptions Options(const Args& args, std::uint32_t limit) {
   qfn::ModelOptions options{.max_context = 4096,
                             .mtp_model_path = args.mtp,
+                            .dflash_model_path = args.dflash,
                             .max_draft_tokens = limit,
                             .decode_concurrency = 1};
+  if (!args.trim.empty()) {
+    options.head_trim_set_path = args.trim;
+    options.head_trim_threshold = 0.25F;
+    options.head_trim_discard_aware = true;
+    options.head_trim_skip_scored = true;
+  }
   return qwen38_flash_next_test::FlashNext(options);
 }
 
@@ -227,16 +238,25 @@ int main(int argc, char** argv) {
       args.model = argv[i + 1];
     else if (flag == "--mtp-model")
       args.mtp = argv[i + 1];
+    else if (flag == "--dflash-model")
+      args.dflash = argv[i + 1];
     else if (flag == "--record")
       args.record = argv[i + 1];
+    else if (flag == "--vocab-trim-set")
+      args.trim = argv[i + 1];
     else
       args.model.clear();
   }
-  if (args.model.empty() || args.mtp.empty() || argc % 2 == 0) {
-    std::cerr << "Usage: depth_session_test --model FIRST.gguf --mtp-model "
-                 "MTP.gguf [--record OUT.jsonl]\n";
+  if (args.model.empty() || args.mtp.empty() == args.dflash.empty() ||
+      argc % 2 == 0) {
+    std::cerr << "Usage: depth_session_test --model FIRST.gguf (--mtp-model "
+                 "MTP.gguf | --dflash-model DFLASH2.gguf) [--vocab-trim-set "
+                 "IDS] [--record OUT.jsonl]\n";
     return 77;
   }
+  // DFlash2 drafts one block of at most seven: limits past it must be
+  // refused at load, never served.
+  const bool dflash = !args.dflash.empty();
   std::ofstream record;
   if (!args.record.empty()) {
     record.open(args.record, std::ios::trunc);
@@ -262,7 +282,7 @@ int main(int argc, char** argv) {
       error = e.what();
     }
     if (!model) {
-      // The logging-only build caps MTP at seven drafts.
+      // The logging-only build caps MTP at seven drafts; DFlash2 always does.
       const bool refused = limit > kFirstLimit &&
                            error.find("at most seven") != std::string::npos;
       Outcome o{.limit = limit,
@@ -274,6 +294,12 @@ int main(int argc, char** argv) {
       failed = failed || !refused;
       std::cerr << "limit " << limit << ": " << (refused ? "refused" : "FAIL")
                 << ": " << error << '\n';
+      continue;
+    }
+    if (dflash && limit > kFirstLimit) {
+      std::cerr << "FAIL: limit " << limit
+                << ": DFlash2 loaded past its seven-draft block\n";
+      failed = true;
       continue;
     }
     try {
@@ -358,7 +384,7 @@ int main(int argc, char** argv) {
         outcomes.push_back(std::move(o));
       }
     }
-    if (probe != nullptr) {
+    if (probe != nullptr && !dflash) {
       try {
         const auto longest = CheckProbeRecords(probe, &probe_offset);
         std::cout << "limit " << limit << ": probe records keep their layout; "

@@ -27,6 +27,7 @@
 
 #include "src/families/qwen/kernels/ops/token.hpp"
 #include "src/families/qwen/qwen4exp_engine/decode_switches.hpp"
+#include "src/families/qwen/qwen4exp_engine/head_trim.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/blaslt.hpp"
@@ -476,6 +477,36 @@ public:
   void ClearDflashFeatures(bool prompt) const noexcept {
     dflash_last_[prompt ? 1 : 0] = {};
   }
+  /// Target rows the trimmed head scored and how many fell back to the full
+  /// head, since the executor was created. Zero without a trimmed head.
+  /// Waits for the stream.
+  [[nodiscard]] HeadTrimStats HeadStatistics() const;
+  /// The trimmed head's device-side phase times (zero unless timing is on).
+  /// Waits for the stream.
+  [[nodiscard]] HeadTimingStats HeadTimingStatistics() const;
+  /// The fallback's measurement counters (zero unless counters are on).
+  /// Waits for the stream.
+  [[nodiscard]] HeadCounterStats HeadCounterStatistics() const;
+  /// The row log of the trimmed head's calls (zero unless
+  /// --vocab-trim-rowlog). Waits for the stream.
+  [[nodiscard]] HeadRowLogStats HeadRowLogStatistics() const;
+  /// Records one verification round for the counters: the chain of `rows`
+  /// rows whose head call was the latest one, of which `keep` positions were
+  /// kept. Stream-ordered, no host wait; a no-op unless counters are on.
+  void RecordHeadChain(std::uint32_t rows, std::uint32_t keep) const;
+  /// For a chain run with head_mode kHeadChainLazy (the latest Forward, or
+  /// the latest ForwardBatch with this session's rows selected by
+  /// SelectBatchLogits): called when the verification loop is about to use
+  /// row `from` of the chain's `rows`. If that row's full-head read was
+  /// deferred, runs one pass for it and every deferred row after it and
+  /// copies those rows into `host_rows` (row j at host_rows + j * vocab); a
+  /// later call for one of them finds it done. Exact: each row gets the bits
+  /// an eager pass would have given it. A no-op when row `from` was not
+  /// deferred (or is done). Waits for the stream only when it runs a pass.
+  [[nodiscard]] bool ResolveDeferredHeadRows(std::uint32_t from,
+                                             std::uint32_t rows,
+                                             float* host_rows,
+                                             std::string* error_msg) const;
 
   ~Executor();
   /// For the thread that runs passes. Cache captures and restores beside
@@ -564,7 +595,8 @@ public:
       std::uint32_t n_logits, float* logits, ForwardMode mode,
       std::string* error_msg,
       std::span<PrefillCheckpoint* const> checkpoints = {},
-      std::span<const std::int32_t> next = {}) const;
+      std::span<const std::int32_t> next = {},
+      std::uint32_t head_mode = kHeadChainInline) const;
 
   /// Layer boundaries for splitting a prefill pass into at most `groups`
   /// groups of about equal depth, never before the PLE layer has read its
@@ -620,6 +652,9 @@ public:
     Session* session;
     std::span<const std::int32_t> tokens;
     bool speculative;
+    /// kHeadChain*: how this chain's fallback flags are handled
+    /// (--vocab-trim-discard-aware); ignored for a chain of one token.
+    std::uint32_t head_mode{kHeadChainInline};
   };
   /// Packs independent decode chains for shared projections. Every chain
   /// keeps its own recurrent/KV state and the decode arithmetic (<=8 rows).
@@ -670,10 +705,13 @@ public:
   /// most eight rows, so every row has the arithmetic of an ordinary
   /// verification. Logit rows are selected as after ForwardBatch, and
   /// Rollback() cuts the chain back to any kept prefix. Copies, and MTP
-  /// chains of nine rows or more, verify here.
-  [[nodiscard]] bool ForwardWide(Session& session,
-                                 std::span<const std::int32_t> tokens,
-                                 std::string* error_msg) const;
+  /// chains of nine rows or more, verify here. `head_mode` is the chain's
+  /// kHeadChain* (BatchItem): copies keep kHeadChainInline; MTP chains of
+  /// nine rows or more pass their own.
+  [[nodiscard]] bool ForwardWide(
+      Session& session, std::span<const std::int32_t> tokens,
+      std::string* error_msg,
+      std::uint32_t head_mode = kHeadChainInline) const;
   /// Moves kept trunk hidden row `row` to row 0 (the draft block caught up
   /// to it, so the rows before it are no longer needed).
   [[nodiscard]] bool KeepHiddenRow(Session& session, std::uint32_t row,
@@ -972,7 +1010,12 @@ private:
              std::uint32_t n_tokens, std::string* error_msg) const;
   /// Drafts also call Dense with the output weight while pass_lora_ is set.
   /// Only the target projects through this entry point.
-  bool TargetHead(std::uint32_t rows, bool packed, std::string* error) const;
+  /// With the trimmed head it is HeadProject, which takes the remaining
+  /// arguments; without it they are unused.
+  bool TargetHead(std::uint32_t rows, bool packed, std::string* error,
+                  const HeadChains* chains = nullptr,
+                  std::uint32_t site = kRowSiteDecodeOne,
+                  std::uint32_t sessions = 1) const;
   /// The output head over Q6_K rows (DeviceModel::output_q6k) on int8
   /// WMMA, 32 rows per weight pass: every head row takes this one route at
   /// any batch width.
@@ -1148,6 +1191,24 @@ private:
   /// groups it holds, in group order; draft_table_rows values in all.
   bool DraftTableLogits(const Session& session, const float* x, float* logits,
                         std::string* error_msg) const;
+  /// The output head over `rows` rows of x (x[r] is cols floats), written as
+  /// full-vocabulary logits: out[r * vocab + id]. With the trimmed head
+  /// (head_trim.hpp) only the scored tokens are projected and every other
+  /// token is -infinity; `fallback` also re-runs the full head, for the
+  /// rows whose best probability is under the threshold. Draft heads pass
+  /// false: a draft only proposes. `batch` selects DenseBatch.
+  bool HeadProject(const float* x, float* out, std::uint32_t rows, bool batch,
+                   bool fallback, std::string* error_msg,
+                   const HeadChains* chains = nullptr,
+                   std::uint32_t site = kRowSiteDecodeOne,
+                   std::uint32_t sessions = 1) const;
+  /// The full-head pass for the rows flagged in head_flags_ (quantize the
+  /// activations, read the head, correct the rows of `out`). Shared by
+  /// HeadProject and ResolveDeferredHeadRows.
+  /// Returns the flags of the rows that got the full matrix (the second
+  /// tier's escalations, or the flagged rows without a second tier).
+  const std::int32_t* HeadFallbackPass(const float* x, float* out,
+                                       std::uint32_t rows) const;
   /// Small-head draft logits: prefix rows, then the table rows with empty
   /// slots at -infinity.
   /// With `sketch` (a greedy draft: only its argmax and confidence are
@@ -1207,39 +1268,8 @@ private:
                    std::uint32_t first_layer, std::uint32_t end_layer,
                    std::string* error_msg,
                    std::span<PrefillCheckpoint* const> checkpoints = {},
-                   bool embeddings_ready = false) const;
-  /// Trunk layer `il`'s mixer input: the residual mixed into s_.mixed.
-  bool MixerInput(const DeviceLayer& l, std::uint32_t il, std::uint32_t rows,
-                  bool normed, std::string* error_msg) const;
-  /// The layer from its mixer's output to its MoE output, both in
-  /// s_.block_out. `defer_epilogue` lets a decode pass leave the MoE epilogue
-  /// to the combine that follows.
-  bool FfnOutput(const DeviceLayer& l, std::uint32_t rows, bool defer_epilogue,
-                 std::string* error_msg) const;
-  /// The grouped norm layer `il + 1`'s mixer starts with, which layer `il`'s
-  /// last combine computes; null for the last layer and before a PLE layer.
-  [[nodiscard]] const float* NextNorm(std::uint32_t il) const;
-  struct PairLane;
-  /// Rows of the first batch of a TP=2 prompt pass of `tokens` rows from
-  /// `position`, or zero when the pass runs as one batch: the batches are
-  /// about equal, and the second starts where a following pass would.
-  [[nodiscard]] std::uint32_t PairLead(std::uint32_t position,
-                                       std::uint32_t tokens) const noexcept;
-  /// A prompt pass as two batches of `lead` and the remaining rows whose
-  /// layers alternate, so each batch's partial sums cross the link while the
-  /// other batch computes. Equals two passes of those rows, bit for bit.
-  /// Forward has validated the pass, staged its tokens and the first batch's
-  /// control, and started the n-gram read for all its rows.
-  bool ForwardPair(Session& session, std::span<const std::int32_t> tokens,
-                   std::uint32_t lead, std::uint32_t n_logits, float* logits,
-                   std::string* error_msg) const;
-  /// Runs the lane's parts up to the next sum it starts, or to the end.
-  bool AdvanceLane(Session& session, PairLane& lane,
-                   std::string* error_msg) const;
-  /// Finishes the lane's sum in flight and the layer it ends.
-  bool FinishLaneSum(PairLane& lane, std::string* error_msg) const;
-  void EnterLane(const PairLane& lane) const;
-  void LeaveLane(PairLane& lane) const;
+                   bool embeddings_ready = false,
+                   std::uint32_t head_mode = kHeadChainInline) const;
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos, bool token,
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,
@@ -1832,6 +1862,42 @@ private:
   [[nodiscard]] bool WaitDeferredRows(std::string* error_msg) const;
   std::int32_t* mtp_token_host_{nullptr};
   MtpCandidateLogits* mtp_candidates_host_{nullptr};
+  /// Trimmed head scratch (see HeadProject): compact logits, one flag per
+  /// row, and the counters (rows, fallback rows, full-head passes).
+  float* head_compact_{nullptr};
+  std::int32_t* head_flags_{nullptr};
+  /// Second tier (--vocab-trim-tier2): the rows that escalated to the full
+  /// matrix; null without the tier.
+  std::int32_t* head_flags2_{nullptr};
+  unsigned long long* head_counters_{nullptr};
+  /// Timing counters (HeadTimingStats::kCounterCount) then five timestamps;
+  /// null unless the head's timing is on. `head_ns_per_tick_` is the clock's.
+  unsigned long long* head_timing_{nullptr};
+  double head_ns_per_tick_{0.0};
+  /// Fallback counters (HeadCounterStats::kCounterCount) and one word per row
+  /// saying whether the argmax changed; null unless counters are on.
+  unsigned long long* head_ctr_{nullptr};
+  /// Row log (kRowLogWords counters); null unless --vocab-trim-rowlog.
+  unsigned long long* head_rowlog_{nullptr};
+  std::int32_t* head_rowinfo_{nullptr};
+  void* head_quantized_{nullptr};
+  /// Discard-aware flagging (--vocab-trim-discard-aware): the argmax token of
+  /// each scored row, the flags of rows whose read is deferred (device, and a
+  /// pinned host copy downloaded with the logits), a pinned host staging of
+  /// the flags of a deferred pass, and the latest head call's input and
+  /// output so a deferred pass can run later. Null unless the flag is on.
+  std::int32_t* head_argmax_{nullptr};
+  std::int32_t* head_defer_{nullptr};
+  std::int32_t* head_defer_host_{nullptr};
+  std::int32_t* head_flags_host_{nullptr};
+  mutable bool head_lazy_{false};  ///< the latest forward had lazy chains
+  mutable const float* head_last_x_{nullptr};
+  mutable float* head_last_out_{nullptr};
+  mutable std::uint32_t head_last_rows_{0};
+  /// The latest head call's row where the selected session's chain starts:
+  /// SelectBatchLogits' offset, 0 after Forward (a 9-16-row verification
+  /// included, whose rows stay selected in the session scratch).
+  mutable std::uint32_t head_first_row_{0};
   /// The model geometry allows the wide mixer route (see Combine).
   bool wide_mixer_{false};
   /// Set by Moe when its epilogue is left for the combine that follows.

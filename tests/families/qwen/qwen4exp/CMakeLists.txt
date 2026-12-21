@@ -168,6 +168,21 @@ set_tests_properties(qwen4exp.blaslt_ops PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;rdna35")
 add_dependencies(qwen4exp_tests qwen4exp_blaslt_ops_test)
 
+# The trimmed output head's kernels (head_trim_kernels.hpp) against host
+# references and the dense head. The file keeps the replaced fallback kernel
+# as its reference: device code, so HIP-Clang compiles it, with the kernel
+# library's floating-point flags so the bit comparisons hold.
+add_executable(qwen4exp_head_trim_ops_test head_trim_ops_test.cpp)
+set_source_files_properties(head_trim_ops_test.cpp PROPERTIES LANGUAGE HIP
+  COMPILE_OPTIONS
+  "${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-command-line-argument")
+target_include_directories(qwen4exp_head_trim_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_head_trim_ops_test PRIVATE qwen4exp_test_hip)
+add_test(NAME qwen4exp.head_trim_ops COMMAND qwen4exp_head_trim_ops_test)
+set_tests_properties(qwen4exp.head_trim_ops PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;rdna35")
+add_dependencies(qwen4exp_tests qwen4exp_head_trim_ops_test)
+
 add_executable(qwen4exp_hc_mix_ops_test hc_mix_ops_test.cpp)
 target_include_directories(qwen4exp_hc_mix_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_hc_mix_ops_test PRIVATE qwen4exp_test_hip)
@@ -306,6 +321,12 @@ add_test(NAME qwen4exp.wide_verification_wide16_off
 set_tests_properties(qwen4exp.wide_verification_wide16_off PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;rdna35"
   ENVIRONMENT "GUFO_DISABLE_WIDE16=1")
+# A 9-16-row verification on the lazy trimmed head (Flash-Next's trim) after
+# a batched decode resolves its deferred rows exactly (item 94.22).
+add_test(NAME qwen4exp.lazy_head_after_batch
+  COMMAND qwen4exp_wide_verification_test --lazy-head-only)
+set_tests_properties(qwen4exp.lazy_head_after_batch PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;rdna35")
 # The rope phase and RMS checks compare against the scalar CPU oracle.
 target_link_libraries(qwen4exp_attention_ops_test PRIVATE
   gufo_qwen_qwen4exp_reference)
@@ -371,7 +392,7 @@ if (TARGET gufo_qwen38_flash_next_hip)
     gufo_qwen_qwen4exp_reference gufo_qwen38_flash_next_hip qwen4exp_test_hip)
   add_test(NAME qwen38_flash_next.text_lora COMMAND qwen38_flash_next_text_lora_test)
   set_tests_properties(qwen38_flash_next.text_lora PROPERTIES
-    LABELS "qwen38_flash_next;qwen4exp;hip;gpu;gfx1151;external-model"
+    LABELS "qwen38_flash_next;qwen4exp;hip;gpu;rdna35;external-model"
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 3600)
 endif()
 
@@ -389,7 +410,7 @@ if (TARGET gufo_qwen4_35b_a3b_hip)
     gufo_qwen_qwen4exp_reference gufo_qwen4_35b_a3b_hip qwen4exp_test_hip)
   add_test(NAME qwen4_35b_a3b.text_lora COMMAND qwen4_35b_a3b_text_lora_test)
   set_tests_properties(qwen4_35b_a3b.text_lora PROPERTIES
-    LABELS "qwen4_35b_a3b;qwen4exp;hip;gpu;gfx1151;external-model"
+    LABELS "qwen4_35b_a3b;qwen4exp;hip;gpu;rdna35;external-model"
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 3600)
 endif()
 

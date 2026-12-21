@@ -79,6 +79,9 @@ typedef struct GufoChatMetrics {
   GufoChatBytes execution_plan;
   GufoChatBytes component_cache_json;
   GufoChatBytes timings_json;
+  /* A JSON object of model-specific runner counters, merged into the usage
+     `gufo` object after `draft_rounds`; empty for none. */
+  GufoChatBytes runner_counters_json;
 } GufoChatMetrics;
 
 typedef struct GufoChatNonStreamingInput {

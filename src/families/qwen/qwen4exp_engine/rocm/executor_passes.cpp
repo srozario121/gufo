@@ -114,7 +114,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                        std::uint32_t n_logits, float* logits, ForwardMode mode,
                        std::string* error_msg,
                        std::span<PrefillCheckpoint* const> checkpoints,
-                       std::span<const std::int32_t> next) const {
+                       std::span<const std::int32_t> next,
+                       std::uint32_t head_mode) const {
   // Only this call's PLE layer, or its first layer hook, may start the
   // prefetch of `next`.
   struct NextHint {
@@ -129,6 +130,13 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     prefetch_next_ = next;
   }
   const bool speculative = mode == ForwardMode::kVerify;
+  // Only a verification chain with several logit rows has rows to discard or
+  // defer, and only when the flag is on.
+  if (!speculative || head_argmax_ == nullptr || n_logits < 2 ||
+      head_mode > kHeadChainLazy)
+    head_mode = kHeadChainInline;
+  head_lazy_ = head_mode == kHeadChainLazy;
+  head_first_row_ = 0;
   PrefillPhase phase(mode == ForwardMode::kPrefill);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
@@ -165,7 +173,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       return false;
     }
   }
-  if (n == 0 || n > pass_rows() || 
+  if (n == 0 || n > pass_rows() ||
       (speculative && n > options_.max_verify && !wide16)) {
     AssignError(error_msg, "token batch is empty or exceeds the batch limit");
     return false;
@@ -198,6 +206,11 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     scratch_rows_ = wide_set_rows_[set];
     UseScratch(wide_sets_[set]);
   }
+  // A deferred pass later needs this call's head input and output: those of
+  // the scratch set this pass runs on, which graph replay does not re-read.
+  head_last_x_ = s_.mixed;
+  head_last_out_ = s_.logits;
+  head_last_rows_ = n_logits;
   if (n_logits > n - lead ||
       (n_logits > options_.max_logit_rows && !wide16)) {
     AssignError(error_msg, "requested logit rows exceed the batch or limit");
@@ -418,7 +431,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                             (static_cast<std::uint64_t>(sparse) << 33) |
                             (std::uint64_t{logits != nullptr} << 34) |
                             (std::uint64_t{chain} << 36) |
-                            (std::uint64_t{fused_steer} << 37);
+                            (std::uint64_t{fused_steer} << 37) |
+                            (std::uint64_t{head_mode} << 38);
   if (fused_steer &&
       session.steer_graph_identity_ != plan->SteeringGraphIdentity()) {
     for (auto it = session.graphs_.begin(); it != session.graphs_.end();) {
@@ -452,8 +466,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   const auto body = [&] {
     return ForwardBody(session, n, n_logits, logits != nullptr, speculative,
                        sparse, start_pos, graph ? graph_pool_grid : pool_grid,
-                       first_layer, c.num_layers, error_msg, checkpoints,
-                       graph) &&
+                       first_layer, c.num_layers, error_msg, checkpoints, graph,
+                       head_mode) &&
            (plan == nullptr || n_logits == 0 ||
             ReadLoraStatus(s_.logits, n_logits, error_msg));
   };
@@ -579,6 +593,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   const auto deferred = res_deferred_;
   const auto shexp_half = shexp_half_ready_;
   const auto selected = selected_logits_;
+  const auto head_first_row = head_first_row_;
   const auto wide_rows = wide_rows_;
   const auto prefetch_next = prefetch_next_;
   // A decode's Forward clears both on return.
@@ -673,6 +688,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   res_deferred_ = deferred;
   shexp_half_ready_ = shexp_half;
   selected_logits_ = selected;
+  head_first_row_ = head_first_row;
   wide_rows_ = wide_rows;
   prefetch_next_ = prefetch_next;
   routed_max_rows_ = routed_max_rows;
@@ -754,9 +770,15 @@ void Executor::CaptureDflash(
   dflash_last_[wide ? 1 : 0] = f;
 }
 
-bool Executor::TargetHead(std::uint32_t rows, bool packed,
-                          std::string* error) const {
+bool Executor::TargetHead(std::uint32_t rows, bool packed, std::string* error,
+                          const HeadChains* chains, std::uint32_t site,
+                          std::uint32_t sessions) const {
   auto* logits = packed ? batch_logits_ : s_.logits;
+  // Model refuses request adapters under the trimmed head: its fallback reads
+  // the confidence of the rows before an output update.
+  if (model_->head_trim() != nullptr)
+    return HeadProject(s_.mixed, logits, rows, packed, true, error, chains,
+                       site, sessions);
   const auto& head = model_->output();
   if (!(packed ? DenseBatch(head, s_.mixed, logits, rows, error)
                : Dense(head, s_.mixed, logits, rows, error)))
@@ -775,7 +797,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            std::uint32_t first_layer, std::uint32_t end_layer,
                            std::string* error_msg,
                            std::span<PrefillCheckpoint* const> checkpoints,
-                           bool embeddings_ready) const {
+                           bool embeddings_ready,
+                           std::uint32_t head_mode) const {
   UseYarn(session);
   const Config& c = config();
   if (first_layer == 0) {
@@ -996,7 +1019,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     if (!HcMix(model_->hc_head(),
                s_.res + std::size_t{checkpoint->tokens - 1} * c.HcDim(), false,
                s_.mixed, nullptr, 1, error_msg) ||
-        !TargetHead(1, false, error_msg) ||
+        !TargetHead(1, false, error_msg, nullptr, kRowSiteCheckpoint) ||
         !Check(hipMemcpyAsync(checkpoint->logits.data(), s_.logits,
                               std::size_t{c.vocab_size} * sizeof(float),
                               hipMemcpyDeviceToHost, stream_),
@@ -1023,6 +1046,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     return false;
   }
   if (n_logits > 0) {
+    const bool in_prefill = prefill_phase;
     PrefillPhase head_phase(false);
     // Only the requested tail needs the head's normalization.
     const std::size_t skip = static_cast<std::size_t>(n - n_logits);
@@ -1050,8 +1074,29 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
     const auto rows =
         static_cast<std::uint32_t>(batched_heads ? head_rows : n_logits);
+    HeadChains chains;
+    if (head_mode != kHeadChainInline) {
+      chains.count = 1;
+      chains.first[0] = 0;
+      chains.rows[0] = n_logits;
+      chains.mode[0] = head_mode;
+      // Row j of the logits is the input token skip + j; the next token is
+      // the draft it is judged against.
+      chains.tokens = s_.tokens + skip;
+    }
     if (!HcMix(head, head_in, false, s_.mixed, nullptr, rows, error_msg) ||
-        !TargetHead(rows, false, error_msg)) {
+        !TargetHead(rows, false, error_msg, &chains,
+                    in_prefill    ? kRowSitePrefill
+                    : speculative ? kRowSiteVerify
+                                  : kRowSiteDecodeOne)) {
+      return false;
+    }
+    if (head_mode == kHeadChainLazy && download_logits &&
+        !Check(hipMemcpyAsync(
+                   head_defer_host_, head_defer_,
+                   static_cast<std::size_t>(n_logits) * sizeof(std::int32_t),
+                   hipMemcpyDeviceToHost, stream_),
+               "deferred head flags download", error_msg)) {
       return false;
     }
     for (std::size_t i = 0; batched_heads && i < checkpoints.size(); ++i) {

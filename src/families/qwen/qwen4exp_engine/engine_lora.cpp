@@ -18,13 +18,19 @@ namespace gufo::models::qwen4exp {
 
 bool Model::SupportsTextLora() const noexcept {
   return text_lora_traversal_ && !weights_->hadamard_folded &&
-         options_.tp_communicator == nullptr && traits().TextLoraSites().Any();
+         !head_trimmed_ && options_.tp_communicator == nullptr &&
+         traits().TextLoraSites().Any();
 }
 
 ext::TextLoraRegistration Model::RegisterLora(const std::string& path) {
   // Both ranks would add the update to their partial sums.
   if (options_.tp_communicator != nullptr)
     throw std::invalid_argument(path + ": LoRA is not supported under TP=2");
+  // The adapter check rejects nonfinite logits, and the trimmed head writes
+  // -infinity for the tokens it does not score.
+  if (head_trimmed_)
+    throw std::invalid_argument(
+        path + ": LoRA is not supported with the trimmed head");
   const std::string model(traits().display_name());
   const auto enabled = traits().TextLoraSites();
   if (!enabled.Any())
@@ -95,6 +101,9 @@ ext::TextLoraRegistration Model::RegisterSteering(const std::string& path,
   if (options_.tp_communicator != nullptr)
     throw std::invalid_argument(path +
                                 ": steering is not supported under TP=2");
+  if (head_trimmed_)
+    throw std::invalid_argument(
+        path + ": steering is not supported with the trimmed head");
   const std::string model(traits().display_name());
   // Custom stages can replace the writes steering edits; a Hadamard-folded
   // residual basis is rotated away from the file's directions.

@@ -1906,6 +1906,8 @@ struct TextGenerationScheduler::Impl {
       const auto step = request->runner_request.DecodeStep(remaining);
       RecordDecodeStepDrafts(*request, step);
       AddDrafterTiming(step, &request->result);
+      if (!step.counters.empty())
+        AddRunnerCounters(step.counters, &request->result.runner_counters);
 
       CheckPreviewResult(request, step);
       for (const auto& selection : step.selections) {
@@ -2220,6 +2222,8 @@ struct TextGenerationScheduler::Impl {
       }
       RecordDecodeStepDrafts(*item.request, step);
       AddDrafterTiming(step, &item.request->result);
+      if (!step.counters.empty())
+        AddRunnerCounters(step.counters, &item.request->result.runner_counters);
 
       bool published = true;
       try {
