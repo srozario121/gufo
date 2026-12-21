@@ -396,6 +396,7 @@ std::shared_ptr<Model> Model::Load(
     exec.dflash2_mixed = m->dflash_->feature() == Dflash2::Feature::kMixedRead;
   }
   exec.bf16_prefill_residual = options.traits->bf16_prefill_residual();
+  exec.non_blocking_streams = options.traits->non_blocking_compute_streams();
   exec.ops = options.ops;
   exec.text_lora = m->SupportsTextLora();
   if (options.tp_communicator != nullptr) {

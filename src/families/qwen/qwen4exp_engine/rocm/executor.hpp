@@ -410,6 +410,14 @@ public:
     /// After the stream has drained: false with the first failure of a
     /// queued exchange.
     std::function<bool(std::string*)> reduce_status;
+    /// stream_, side_stream_, prefetch_stream_ and step_stream_ are
+    /// hipStreamNonBlocking
+    /// (ModelTraits::non_blocking_compute_streams): no launch waits on the
+    /// legacy null stream's last command. Create then synchronizes the
+    /// device before the first pass, and RestoreSnapshot's non-forked upload
+    /// runs on stream_ and synchronizes it. Off: blocking streams, as
+    /// upstream.
+    bool non_blocking_streams{false};
   };
 
   /// Target feature rows of the last pass (DFlash2): F16 [rows][5 x hidden],
