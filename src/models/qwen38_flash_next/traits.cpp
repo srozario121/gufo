@@ -141,6 +141,9 @@ public:
             .shared_down = true,
             .output = true};
   }
+  [[nodiscard]] bool non_blocking_compute_streams() const noexcept override {
+    return true;
+  }
 };
 
 }  // namespace

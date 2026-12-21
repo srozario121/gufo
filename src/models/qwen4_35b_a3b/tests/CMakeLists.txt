@@ -12,6 +12,17 @@ set_tests_properties(qwen4_35b_a3b.mtp_sampling PROPERTIES
   LABELS "qwen4-35b-a3b;cpu")
 add_dependencies(qwen4_35b_a3b_tests qwen4_35b_a3b_mtp_sampling_test)
 
+# The fork's shared-engine hooks stay at their upstream defaults for this
+# model (fork_defaults_test.cpp).
+add_executable(qwen4_35b_a3b_fork_defaults_test fork_defaults_test.cpp)
+target_link_libraries(qwen4_35b_a3b_fork_defaults_test PRIVATE
+  gufo_qwen4_35b_a3b gufo_qwen_qwen4exp_model)
+add_test(NAME qwen4_35b_a3b.fork_defaults
+  COMMAND qwen4_35b_a3b_fork_defaults_test)
+set_tests_properties(qwen4_35b_a3b.fork_defaults PROPERTIES
+  LABELS "qwen4-35b-a3b;cpu")
+add_dependencies(qwen4_35b_a3b_tests qwen4_35b_a3b_fork_defaults_test)
+
 if(TARGET gufo_qwen4_35b_a3b_hip)
   # Use SC117 P3 rank-2 F16 with UD-Q4_K_XL and the external Q8_0 MTP
   # head. QWEN4_35B_A3B_MIXED_LORA must change the poem logits and let
