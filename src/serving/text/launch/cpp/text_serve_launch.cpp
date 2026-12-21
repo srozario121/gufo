@@ -4,10 +4,12 @@
 
 #include <gufo/text_launch.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -38,6 +40,10 @@
 
 namespace gufo::server {
 namespace {
+
+// Flash-Next's DFlash2 drafter block (Dflash2::kMaxDraft, which the model's
+// loader enforces too); --draft-tokens above it is refused for dflash2.
+constexpr std::size_t kFlashNextDflash2MaxDraftTokens = 7;
 
 std::optional<bool> Choice(GufoTextChoice choice) {
   if (choice == GUFO_TEXT_AUTO)
@@ -323,8 +329,28 @@ bool TextLaunch::Load(const ext::ParsedOptions& provider_options,
             if (info.id == provider.id)
               provider_uses_hip_ = info.uses_hip;
           }
+          // --draft-tokens reaches Flash-Next (the engine refuses a limit
+          // above fourteen).
+          SpeculativeFlags flags;
+          if (provider.id == "flash-next-q4" && config_.draft_tokens_given) {
+            // DFlash2 proposes one block of at most seven drafts
+            // (Dflash2::kMaxDraft): refuse a deeper limit rather than clamp
+            // it, so an MTP render is never served silently as DFlash2.
+            if (speculative_.backend == TextSpeculativeBackend::kDFlash &&
+                config_.draft_tokens > kFlashNextDflash2MaxDraftTokens)
+              throw std::invalid_argument(
+                  "--draft-tokens " + std::to_string(config_.draft_tokens) +
+                  " exceeds --speculative dflash2's limit of " +
+                  std::to_string(kFlashNextDflash2MaxDraftTokens) +
+                  " (one drafter block); omit it or pass 1.." +
+                  std::to_string(kFlashNextDflash2MaxDraftTokens));
+            flags.max_draft_tokens =
+                static_cast<std::uint32_t>(std::min<std::size_t>(
+                    config_.draft_tokens,
+                    std::numeric_limits<std::uint32_t>::max()));
+          }
           ApplySpeculativeSettings(
-              ResolveSpeculativeSettings(provider, speculative_backend_, {}),
+              ResolveSpeculativeSettings(provider, speculative_backend_, flags),
               &options->speculative);
           speculative_ = options->speculative;
           return true;
@@ -441,6 +467,11 @@ std::optional<ServeResult> TextLaunch::Run() {
       .tp_gid_index = config_.tp_gid_index.value_or(0),
       .tp_options_given = config_.tp_options_given,
   };
+  if (config_.draft_tokens_given)
+    Logger::Info("speculative",
+                 "event=draft_tokens option=--draft-tokens "
+                 "action=honoured_for=flash-next-q4 value=" +
+                     std::to_string(config_.draft_tokens));
   const GufoServeHost serve = serve_host_.host();
   const GufoTextHost text = host();
   std::int32_t exit_code = 0;

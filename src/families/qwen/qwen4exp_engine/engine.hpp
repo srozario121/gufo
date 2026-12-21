@@ -78,7 +78,7 @@ struct ModelOptions {
   /// alternative to `mtp_model_path`.
   std::string dflash_model_path;
   /// Maximum proposals per cycle; acceptance history selects the length.
-  std::uint32_t max_draft_tokens = kMaxMtpDraftTokens;
+  std::uint32_t max_draft_tokens = kDefaultMtpDraftTokens;
   std::string vision_model_path;
   /// Fixed serving capacity used by the calibrated MTP cost model. Keeping
   /// it independent of scheduler timing preserves seeded request replay.
@@ -230,6 +230,8 @@ public:
   void LimitCopyRows(std::uint32_t rows) noexcept;
   /// Caps the pinned logit rows (Executor::LimitFrontierRows), likewise.
   void LimitFrontierRows(std::uint32_t rows) noexcept;
+  /// Rows one wide verification may take (Executor::max_copy_rows): copies,
+  /// and MTP chains past eight rows.
   [[nodiscard]] std::uint32_t MaxCopyRows() const noexcept;
   /// Splits the following prefill passes into at most `groups` layer groups
   /// and calls `yield` between them, where other sessions may decode. One

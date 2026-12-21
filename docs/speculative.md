@@ -72,8 +72,9 @@ added to your options.
   Without `--speculative`, `--dspark-model` selects DSpark,
   `--dflash-model` DFlash2 and `--mtp-model` MTP.
 - Each model sets how many tokens its drafter proposes (DFlash2 adapts it, up
-  to seven). `--draft-tokens`, `--min-draft-tokens` and `--draft-policy` are
-  ignored and will be removed.
+  to seven). On `gufo serve llm`, `--draft-tokens` sets Flash-Next's limit (1
+  to 14 with MTP, 1 to 7 with DFlash2). Elsewhere it, `--min-draft-tokens` and
+  `--draft-policy` are ignored and will be removed.
 
 The drafter's weights take memory on top of the model's; the model pages list
 their sizes.

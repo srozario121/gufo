@@ -182,9 +182,10 @@ fn warn_deprecated(text: &impl TextHost, options: &Options<'_>) {
     if options.prefill_chunk_given {
         warn("scheduling", "--prefill-chunk", "layered_prefill");
     }
-    // Each model sets its draft settings (TextSpeculativeDefaults).
+    // Each model sets its draft settings (TextSpeculativeDefaults), except
+    // that --draft-tokens sets Flash-Next's draft limit: the host logs and
+    // applies it.
     for (option, given) in [
-        ("--draft-tokens", options.draft_tokens_given),
         ("--min-draft-tokens", options.min_draft_tokens_given),
         ("--draft-policy", options.draft_policy_given),
     ] {
