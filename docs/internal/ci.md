@@ -100,8 +100,10 @@ sections as an uncached one. Only symbol-table sections differ: ccache passes
 the compiler its arguments in another order, and clang names each HIP
 compilation unit (`__hip_cuid_<hash>`) after a hash of them.
 
-`main`'s package build also builds the checked package, only to save
-`gufo-checked-ccache` for pull requests; it pushes nothing to Cachix. The
+`main`'s package build also builds the checked package, to save
+`gufo-checked-ccache` for pull requests; it pushes nothing to Cachix. A checked
+build compiles every gpu-test test target, so it is also the compile check of
+the GPU tests that no hosted job runs. The
 release package it does push is what a pull request substitutes for its timing
 baseline: `tools/ci/linux-baseline.nix` evaluates to `main`'s own derivation
 as long as the pull request leaves the package definition and `flake.lock`
