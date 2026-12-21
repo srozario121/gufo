@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "src/families/qwen/kernels/ops/token.hpp"
+#include "src/families/qwen/qwen4exp_engine/decode_switches.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/blaslt.hpp"
@@ -418,6 +419,15 @@ public:
     /// runs on stream_ and synchronizes it. Off: blocking streams, as
     /// upstream.
     bool non_blocking_streams{false};
+    /// Read the GUFO_DISABLE_DECODE_* switches once in Create and log them
+    /// (decode_switches.hpp; ModelTraits::reads_decode_switches). Off: the
+    /// environment is ignored and the switches stay off, as upstream.
+    bool decode_switches{false};
+    /// A speculative chain of 9..kWide16Rows rows verifies in one Forward
+    /// pass (max_verify_rows()) unless GUFO_DISABLE_WIDE16 is set
+    /// (ModelTraits::wide16_verification). Off: max_verify_rows() is
+    /// max_speculative() and every scratch keeps upstream's size.
+    bool wide16_verification{false};
   };
 
   /// Target feature rows of the last pass (DFlash2): F16 [rows][5 x hidden],
@@ -870,6 +880,23 @@ public:
   [[nodiscard]] std::uint32_t max_verify() const noexcept {
     return options_.max_verify;
   }
+  /// The most rows one Forward(kVerify) pass takes (item 94, the 9-row
+  /// jump). A chain of 9..kWide16Rows rows verifies in one pass at the
+  /// decode arithmetic: the projections read their weights once for every
+  /// row, while attention, GatedDeltaNet and PLE run as consecutive segments
+  /// of at most eight rows, as ForwardWide's do. max_speculative() without
+  /// Options::wide16_verification, when GUFO_DISABLE_WIDE16=1, without MTP,
+  /// or below an eight-row verifier.
+  [[nodiscard]] std::uint32_t max_verify_rows() const noexcept {
+    return verify_rows_;
+  }
+  /// max_verify_rows() for `session`: a request adapter plan keeps such
+  /// chains on ForwardWide, whose mixers take the plan's updates.
+  [[nodiscard]] std::uint32_t max_verify_rows(
+      const Session& session) const noexcept {
+    return session.lora_ == nullptr ? verify_rows_ : options_.max_speculative;
+  }
+  static constexpr std::uint32_t kWide16Rows = 16;
   [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
   /// The heads of every trunk layer (see DeviceModel).
   [[nodiscard]] const MixerHeads& trunk_heads() const noexcept {
@@ -1143,6 +1170,36 @@ private:
   bool DefaultMtpHead(const DeviceMixer& head, const float* res, bool token,
                       bool candidates, const Session* draft,
                       std::string* error_msg) const;
+  /// One eight-row segment of a 9..kWide16Rows-row Forward verification:
+  /// rows [first, first + count) start at position `start` with `blocks`
+  /// pooled indexer blocks, exactly as consecutive verification passes of
+  /// at most eight rows would (ForwardWide's segments). Segment 0 reads the
+  /// session's control; segment 1 reads wide_controls_ + 1.
+  struct VerifySegment {
+    std::uint32_t first{0}, count{0}, start{0}, blocks{0};
+    bool sparse{false};
+    std::uint32_t complete{0};
+    Session::Control* control{nullptr};
+    /// The attention pooling grid: the backlog eagerly, or the segment's
+    /// graph bound when the pass replays (the kernels read the real count
+    /// from the control).
+    std::uint32_t pool{0};
+    std::uint32_t graph_pool{0};
+  };
+  /// The segments of the Forward pass being queued, or none (count 0) for a
+  /// pass of at most eight rows (every pass without
+  /// Options::wide16_verification).
+  mutable std::array<VerifySegment, kWide16Rows / 8> verify_segments_{};
+  mutable std::uint32_t verify_segment_count_{0};
+  /// Pinned staging for segment 1's control (graph nodes read it).
+  mutable Session::Control* verify_controls_host_{nullptr};
+  /// A layer's PLE step, attention or GatedDeltaNet over the segments of a
+  /// 9-16-row Forward verification: projections once over every row, the
+  /// recurrent and attention cores per segment.
+  bool WideVerifyPle(const DeviceLayer& l, Session& session,
+                     bool embeddings_ready, std::string* error_msg) const;
+  bool WideVerifyMixer(const DeviceLayer& l, std::uint32_t il,
+                       Session& session, std::string* error_msg) const;
   /// Enqueues one trunk batch (control and token upload through logits).
   bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,
                    bool download_logits, bool speculative, bool sparse,
@@ -1426,6 +1483,13 @@ private:
   /// whole shared expert takes (issue #1107). Create measures both layouts
   /// (CalibrateDecodeOverlap). Wide and prefill passes always overlap.
   bool decode_overlap_{false};
+  /// GUFO_DISABLE_DECODE_GRAPHS / GUFO_DISABLE_DECODE_OVERLAP, read once in
+  /// Create when Options::decode_switches is set (decode_switches.hpp). Both
+  /// off unless set to "1".
+  DecodeSwitches decode_switches_;
+  /// max_verify_rows(), fixed in Create: the vector scratch (Q8_1 rows,
+  /// verification logits) is sized for it.
+  std::uint32_t verify_rows_{1};
   /// True only while Run records a graph. Overlapped launches check capture
   /// membership at the fork; eager/replay tests separately check the results.
   /// False on replay, which executes no host dispatch or membership queries.

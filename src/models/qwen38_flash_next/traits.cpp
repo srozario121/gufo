@@ -131,6 +131,12 @@ public:
   [[nodiscard]] std::uint32_t max_mtp_draft_tokens() const noexcept override {
     return 14;
   }
+  [[nodiscard]] bool reads_decode_switches() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] bool wide16_verification() const noexcept override {
+    return true;
+  }
 };
 
 }  // namespace

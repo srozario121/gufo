@@ -433,6 +433,8 @@ std::shared_ptr<Model> Model::Load(
   }
   exec.bf16_prefill_residual = options.traits->bf16_prefill_residual();
   exec.non_blocking_streams = options.traits->non_blocking_compute_streams();
+  exec.decode_switches = options.traits->reads_decode_switches();
+  exec.wide16_verification = options.traits->wide16_verification();
   exec.ops = options.ops;
   exec.text_lora = m->SupportsTextLora();
   if (options.tp_communicator != nullptr) {
@@ -2815,8 +2817,23 @@ bool Session::DecodeStep(std::size_t max_tokens,
   auto& exec = *model_->executor_;
   if (D2Enabled())
     exec.ClearDflashFeatures(false);
-  if (pending.chain.size() > exec.max_verify()) {
-    // A wide copy, or an MTP chain past eight rows (PrepareDecode).
+  if (pending.chain.size() > exec.max_speculative() &&
+      pending.chain.size() <= exec.max_verify_rows(*session_) &&
+      MtpEnabled()) {
+    // A wide copy or an MTP chain of 9-16 rows: one Forward pass (item 94),
+    // with ForwardWide's segments and rows. max_verify_rows() is
+    // max_speculative() without Options::wide16_verification, so only
+    // Flash-Next takes this branch.
+    if (!pending.gpu_verification)
+      verify_logits_.resize(std::max(
+          verify_logits_.size(), pending.chain.size() * model_->VocabSize()));
+    if (!exec.Forward(*session_, pending.chain, pending.chain.size(),
+                      pending.gpu_verification ? nullptr
+                                               : verify_logits_.data(),
+                      rocm::Executor::ForwardMode::kVerify, error_msg))
+      return false;
+  } else if (pending.chain.size() > exec.max_verify()) {
+    // A wide copy, or an MTP chain past max_verify_rows() (PrepareDecode).
     if (!pending.gpu_verification)
       verify_logits_.resize(std::max(
           verify_logits_.size(), pending.chain.size() * model_->VocabSize()));

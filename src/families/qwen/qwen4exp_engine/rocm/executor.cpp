@@ -1,5 +1,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 
+#include <iostream>
+
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 #include "src/platform/os/module.hpp"
 
@@ -656,6 +658,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->model_ = &model;
   e->ngram_ = ngram;
   e->options_ = options;
+  if (options.decode_switches &&
+      !DecodeSwitchesFromEnvironment(&e->decode_switches_, error_msg))
+    return nullptr;
   e->options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);
   e->narrow_batch_ =
       options.narrow_batch == 0
@@ -694,6 +699,21 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                               : options.max_verify,
       e->options_.max_speculative,
       std::min(e->options_.max_logit_rows, kMaxRollbackRows + 1));
+  // One Forward verifies up to kWide16Rows rows only past a full eight-row
+  // verifier, where longer chains would otherwise verify wide, and only for
+  // a model that asks for it (Options::wide16_verification). TP=2 sums and
+  // output hooks follow each mixer's whole output (Attention,
+  // LinearAttention), which WideVerifyMixer projects itself: they keep
+  // ForwardWide.
+  e->verify_rows_ =
+      options.wide16_verification && !e->decode_switches_.disable_wide16 &&
+              model.has_mtp() && model.tp_world_size() <= 1 &&
+              (options.stage_hooks & ext::qwen::qwen4exp::kReduceOutputs) ==
+                  0 &&
+              e->options_.max_speculative == kMaxRollbackRows + 1 &&
+              e->narrow_batch_ >= kWide16Rows
+          ? kWide16Rows
+          : e->options_.max_speculative;
   if (qwen4exp_mmq_init(0) != 0) {
     AssignError(error_msg, "quantized GEMM tier initialization failed");
     return nullptr;
@@ -801,10 +821,12 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   auto& a = e->allocations_;
   Scratch& s = e->s_;
   auto f32 = [&](std::size_t n) { return Alloc<float>(a, n, error_msg); };
+  // The vector routes' Q8_1 rows: eight, or a 9-16-row verification's.
+  const int q8_rows = static_cast<int>(std::max(kVecBatch, e->verify_rows_));
   for (void*& slot : s.x_q8) {
     slot = Alloc<std::uint8_t>(
         a,
-        qwen4exp_mmq_q8_1_bytes(static_cast<int>(kVecBatch),
+        qwen4exp_mmq_q8_1_bytes(q8_rows,
                                 static_cast<int>(model.max_q8_cols())),
         error_msg);
   }
@@ -815,10 +837,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       error_msg);
   const auto q8_1 = [&](std::size_t k) {
     return Alloc<std::uint8_t>(
-        a,
-        qwen4exp_mmq_q8_1_bytes(static_cast<int>(kVecBatch),
-                                static_cast<int>(k)),
-        error_msg);
+        a, qwen4exp_mmq_q8_1_bytes(q8_rows, static_cast<int>(k)), error_msg);
   };
   // The fused mixer's rows (kFusedMixerRows).
   const auto mixer_q8_1 = [&](std::size_t k) {
@@ -931,7 +950,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     e->pair_.control = Alloc<Session::Control>(a, 1, error_msg);
   }
   // A prefill pass's head also takes its checkpoints' last rows.
-  s.logits = f32(static_cast<std::size_t>(e->HeadRowCapacity()) * c.vocab_size);
+  // A 9-16-row verification keeps every row's logits on the device; the
+  // host copy takes them in pieces of max_logit_rows (Forward).
+  s.logits = f32(
+      static_cast<std::size_t>(std::max(e->HeadRowCapacity(), e->verify_rows_)) *
+      c.vocab_size);
   {
     void* control = nullptr;
     void* tokens = nullptr;
@@ -1105,11 +1128,23 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   if (options.non_blocking_streams &&
       !Check(hipDeviceSynchronize(), "executor init", error_msg))
     return nullptr;
+  // Calibrate even when the overlap is switched off, so startup runs the
+  // same passes (the first grows the GEMM tier's arena); only the chosen
+  // layout is then forced serial.
   if (!e->CalibrateDecodeOverlap(error_msg))
     return nullptr;
+  if (options.decode_switches) {
+    const bool calibrated = e->decode_overlap_;
+    if (e->decode_switches_.disable_overlap)
+      e->decode_overlap_ = false;
+    std::cerr << DecodeSwitchesLine(e->decode_switches_, calibrated,
+                                    e->decode_overlap_)
+              << '\n';
+  }
   // The weight prefetch adds cross-stream dependencies of the same kind as
   // the shared-expert overlap; where those cost more than the overlap saves
-  // (issue #1107), the prefetch would too.
+  // (issue #1107), the prefetch would too. GUFO_DISABLE_DECODE_OVERLAP turns
+  // it off with the overlap, so decode passes run on a single stream.
   e->decode_prefetch_ = e->decode_overlap_;
   return e;
 }

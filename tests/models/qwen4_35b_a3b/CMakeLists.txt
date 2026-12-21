@@ -23,7 +23,7 @@ if(TARGET gufo_qwen4_35b_a3b_hip)
   add_test(NAME qwen4_35b_a3b.split_prefill
     COMMAND qwen4_35b_a3b_split_prefill_test)
   set_tests_properties(qwen4_35b_a3b.split_prefill PROPERTIES
-    LABELS "qwen4_35b_a3b;hip;gpu;gfx1151;external-model"
+    LABELS "qwen4_35b_a3b;hip;gpu;rdna35;external-model"
     SKIP_RETURN_CODE 77
     RUN_SERIAL TRUE
     TIMEOUT 600)
