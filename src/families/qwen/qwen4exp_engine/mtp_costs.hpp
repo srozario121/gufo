@@ -5,10 +5,19 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 
 namespace gufo::models::qwen4exp {
+
+/// Verification widths the cost tables measure: 1..8 rows, at most seven MTP
+/// drafts and the anchor. A longer chain (kMaxMtpDraftTokens) is never priced
+/// from these tables; the controllers stop their scans at the last measured
+/// width (mtp_policy.hpp).
+inline constexpr std::size_t kMtpCostWidths = 8;
+static_assert(std::size(MtpCostTable{}.cycle[0][0]) == kMtpCostWidths &&
+              std::size(MtpCostTable{}.sampled_subset[0]) == kMtpCostWidths);
 
 // Seeded sampled policy uses fixed configured capacity for reproducibility;
 // greedy batch policy uses these curves to bootstrap each physical occupancy,
@@ -17,7 +26,7 @@ namespace gufo::models::qwen4exp {
 // Intermediate capacities use the next measured cohort. Context costs
 // interpolate, then extrapolate the measured QSA slope to the native limit.
 // `table` is the model's measured costs (ModelTraits::mtp_costs()).
-[[nodiscard]] inline std::array<float, 8> MtpCycleCosts(
+[[nodiscard]] inline std::array<float, kMtpCostWidths> MtpCycleCosts(
     const MtpCostTable& table, std::uint32_t context, std::uint32_t concurrency,
     bool sampled_subset = false) noexcept {
   const auto cohort = concurrency <= 1   ? 0
@@ -36,7 +45,7 @@ namespace gufo::models::qwen4exp {
   const auto* high_row = sampled_subset && cohort == 0
                              ? table.sampled_subset[interval + 1]
                              : table.cycle[interval + 1][cohort];
-  std::array<float, 8> costs{};
+  std::array<float, kMtpCostWidths> costs{};
   for (std::size_t i = 0; i < costs.size(); ++i) {
     const auto low = low_row[i];
     const auto high = high_row[i];

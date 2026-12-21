@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -24,6 +25,7 @@
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/host.hpp"
 #include "gufo/ext/host_budget.hpp"
+#include "gufo/ext/options.hpp"
 #include "gufo/ext/sha256.hpp"
 #include "src/ext/text_tp.hpp"
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
@@ -1120,6 +1122,33 @@ namespace {
 
 using Fingerprints = Qwen4expCacheIdentities;
 
+/// --mtp-draft-vocab-prefix and --mtp-draft-vocab-set, which only models
+/// that declare them in their extension.json accept (Flash-Next); absent,
+/// the model options keep upstream's draft head.
+bool ApplyDraftVocabOptions(const ext::ParsedOptions& given, bool use_mtp,
+                            ModelOptions* model_options, std::string* error) {
+  const auto* prefix =
+      ext::FindOption<std::int64_t>(given, "--mtp-draft-vocab-prefix");
+  const auto* set =
+      ext::FindOption<std::string>(given, "--mtp-draft-vocab-set");
+  if (prefix == nullptr && set == nullptr)
+    return true;
+  if (!use_mtp ||
+      (prefix != nullptr &&
+       (*prefix < 0 || *prefix > std::numeric_limits<std::uint32_t>::max()))) {
+    if (error)
+      *error =
+          "--mtp-draft-vocab-prefix and --mtp-draft-vocab-set need "
+          "--speculative mtp and a 32-bit prefix";
+    return false;
+  }
+  if (prefix != nullptr)
+    model_options->draft_vocab_prefix = static_cast<std::uint32_t>(*prefix);
+  if (set != nullptr)
+    model_options->draft_vocab_set_path = *set;
+  return true;
+}
+
 /// What the GGUF and non-GGUF entry points share once the artifact's native
 /// context and draft path are known. `fingerprints` fills the disk cache
 /// identities the options leave empty, after the model has loaded.
@@ -1172,23 +1201,35 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           " MTP decoding requires --mtp-model or a GGUF with its MTP block";
     return nullptr;
   }
+  ModelOptions model_options{
+      .max_context = max_context,
+      .mtp_model_path = use_mtp ? mtp_path : std::string{},
+      .dflash_model_path =
+          use_dflash ? options.speculative.draft_model_path : std::string{},
+      .vision_model_path = options.vision_model_path,
+      .decode_concurrency = DecodeConcurrencyForSessions(options.session_count),
+      .rope_scaling = rope_scaling,
+      .traits = &traits,
+      .ops = &ops,
+      .tp_communicator = std::move(tp_communicator),
+  };
+  // The served limit (serve --draft-tokens for Flash-Next; otherwise the
+  // provider default of seven), for a model that takes MTP chains past
+  // seven (ModelTraits::max_mtp_draft_tokens). Others keep the engine
+  // default, as upstream. DFlash2 takes it too, so a limit above its
+  // seven-draft block is refused at load (Model::Load) instead of ignored.
+  const bool draft_limit_option =
+      traits.max_mtp_draft_tokens() != kDefaultMtpDraftTokens;
+  if (draft_limit_option && (use_mtp || use_dflash) &&
+      options.speculative.max_draft_tokens != 0)
+    model_options.max_draft_tokens = options.speculative.max_draft_tokens;
+  // Before the weights load, as the serve flags' own validation is.
+  if (!ApplyDraftVocabOptions(options.provider_options, use_mtp, &model_options,
+                              error))
+    return nullptr;
   std::string load_error;
-  auto model = Model::Load(
-      options.model_path,
-      ModelOptions{
-          .max_context = max_context,
-          .mtp_model_path = use_mtp ? mtp_path : std::string{},
-          .dflash_model_path =
-              use_dflash ? options.speculative.draft_model_path : std::string{},
-          .vision_model_path = options.vision_model_path,
-          .decode_concurrency =
-              DecodeConcurrencyForSessions(options.session_count),
-          .rope_scaling = rope_scaling,
-          .traits = &traits,
-          .ops = &ops,
-          .tp_communicator = std::move(tp_communicator),
-      },
-      std::move(stages), std::move(weights), &load_error);
+  auto model = Model::Load(options.model_path, model_options, std::move(stages),
+                           std::move(weights), &load_error);
   if (!model) {
     if (error)
       *error = "Failed to load " + name + " model: " + load_error;
@@ -1272,6 +1313,20 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
       options.speculative.max_draft_tokens, runner_ids.model, runner_ids.draft,
       runner_ids.model_scheme, runner_ids.draft_scheme);
   runner->FitCopyRows(options.session_count);
+  if (draft_limit_option && use_mtp) {
+    // The widest verification, which bounds an MTP chain past seven drafts
+    // as well as a copy (a chain of `limit` drafts needs limit + 1 rows).
+    const auto rows = runner->TpDecodeRows();
+    const auto limit = model_options.max_draft_tokens;
+    std::cerr << "[mtp-depth] max_copy_rows=" << rows
+              << " draft_limit=" << limit << " sessions="
+              << std::max<std::size_t>(options.session_count, 1) << "\n";
+    if (limit > kMaxBatchedMtpDraftTokens && rows < limit + 1)
+      std::cerr << "[mtp-depth] WARNING max_copy_rows=" << rows
+                << " is below the " << (limit + 1) << " rows a chain of "
+                << limit << " drafts needs: chains are cut to " << rows
+                << " rows\n";
+  }
   runner->SetTpModelIdentity(std::move(tp_identity));
   return runner;
 }

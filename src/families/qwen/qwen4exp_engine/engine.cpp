@@ -8,9 +8,13 @@
 #include <gufo/ext/experimental/device_lora.hpp>
 #include <gufo/ext/host.hpp>
 #include <gufo/ext/host_budget.hpp>
+#include <fstream>
+#include <gufo/ext/gguf_reader.hpp>
+#include <iostream>
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <sstream>
 #include <type_traits>
 
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
@@ -174,10 +178,29 @@ std::shared_ptr<Model> Model::Load(
     AssignError(error_msg, "MTP and DFlash2 drafters are exclusive");
     return nullptr;
   }
+  // A model's MTP limit (ModelTraits::max_mtp_draft_tokens): upstream's
+  // seven unless the model takes the longer chains (Flash-Next: fourteen).
+  const std::uint32_t draft_limit = options.traits->max_mtp_draft_tokens();
   if ((!options.mtp_model_path.empty() || !options.dflash_model_path.empty()) &&
-      options.max_draft_tokens > kMaxMtpDraftTokens) {
+      options.max_draft_tokens > draft_limit) {
+    AssignError(error_msg,
+                std::string(options.traits->display_name()) +
+                    (draft_limit == kDefaultMtpDraftTokens
+                         ? " MTP supports at most seven draft tokens"
+                         : " MTP supports at most " +
+                               std::to_string(draft_limit) + " draft tokens"));
+    return nullptr;
+  }
+  // A deeper MTP limit does not reach DFlash2: one drafter block proposes at
+  // most kMaxDraft tokens, and PendingDecode::d2_top and the request arrays
+  // hold that many. At upstream's limit of seven this never refuses.
+  static_assert(static_cast<std::uint32_t>(Dflash2::kMaxDraft) ==
+                kMaxBatchedMtpDraftTokens);
+  if (!options.dflash_model_path.empty() &&
+      options.max_draft_tokens >
+          static_cast<std::uint32_t>(Dflash2::kMaxDraft)) {
     AssignError(error_msg, std::string(options.traits->display_name()) +
-                               " MTP supports at most seven draft tokens");
+                               " DFlash2 supports at most seven draft tokens");
     return nullptr;
   }
   m->options_ = options;
@@ -276,8 +299,18 @@ std::shared_ptr<Model> Model::Load(
          !m->device_->UseDraftSource(rocm::FromTensor(head), error_msg)))
       return nullptr;
   }
-  if ((m->mtp_weights_ || !options.dflash_model_path.empty()) &&
-      m->device_->output().rows > m->draft_prefix_) {
+  // Upstream's Q4_K draft prefix (#1209) is built by SetDraftVocab for
+  // whichever prefix the run-time plan chooses. Only a model whose options
+  // declare --mtp-draft-vocab-prefix/-set (Flash-Next) sets a plan; without
+  // one, upstream's path is unchanged.
+  const bool draft_plan =
+      m->mtp_weights_ && (options.draft_vocab_prefix != 0 ||
+                          !options.draft_vocab_set_path.empty());
+  if (draft_plan) {
+    if (!m->LoadDraftPlan(options, error_msg))
+      return nullptr;
+  } else if ((m->mtp_weights_ || !options.dflash_model_path.empty()) &&
+             m->device_->output().rows > m->draft_prefix_) {
     std::vector<std::int32_t> specials;
     for (std::uint32_t id = m->draft_prefix_; id < m->device_->output().rows;
          ++id)
@@ -363,6 +396,9 @@ std::shared_ptr<Model> Model::Load(
   }
   rocm::Executor::Options exec;
   exec.narrow_batch = m->PrefillThroughCapacity();
+  // The verifier width stays at eight rows past a limit of seven: a longer
+  // MTP chain verifies wide (Executor::ForwardWide), so every buffer sized
+  // from these is the seven-draft one.
   // A TP=2 prompt pass is at most two narrow batches, whose exchanges
   // overlap (Executor::ForwardPair). Both ranks size it alike; one host's
   // wide passes depend on its free memory.
@@ -373,7 +409,7 @@ std::shared_ptr<Model> Model::Load(
   exec.max_logit_rows =
       m->mtp_weights_ || m->dflash_
           ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                exec.max_batch, std::uint64_t{options.max_draft_tokens} + 1))
+                exec.max_batch, MtpVerifierRows(options.max_draft_tokens)))
           : 1;
   exec.max_speculative = exec.max_logit_rows;
   // Without a drafter, sessions still verify grammar forced tokens. Their
@@ -509,7 +545,64 @@ std::size_t Model::ExpandedQ8_0Tensors() const noexcept {
   return count;
 }
 
+bool Model::LoadDraftPlan(const ModelOptions& options, std::string* error_msg) {
+  const std::uint32_t vocab = device_->output().rows;
+  const std::uint32_t prefix = options.draft_vocab_prefix != 0
+                                   ? options.draft_vocab_prefix
+                                   : draft_prefix_;
+  if (options.draft_vocab_prefix != 0 && prefix >= vocab) {
+    AssignError(error_msg, "draft vocabulary prefix must leave rows out");
+    return false;
+  }
+  std::vector<std::int32_t> set;
+  if (!options.draft_vocab_set_path.empty()) {
+    std::ifstream in(options.draft_vocab_set_path, std::ios::binary);
+    std::ostringstream text;
+    text << in.rdbuf();
+    if (!in.is_open() || in.bad()) {
+      AssignError(error_msg, "cannot read the draft vocabulary set file");
+      return false;
+    }
+    std::string parse_error;
+    auto ids = speculative::ParseTokenIdList(text.str(), vocab, &parse_error);
+    if (!ids) {
+      AssignError(error_msg, "draft vocabulary set: " + parse_error);
+      return false;
+    }
+    set = std::move(*ids);
+  }
+  if (prefix >= vocab)
+    return true;  // the built-in prefix holds the whole head: no small head
+  std::vector<std::int32_t> specials;
+  for (std::uint32_t id = prefix; id < vocab; ++id)
+    if (tokenizer_->IsSpecialToken(id))
+      specials.push_back(static_cast<std::int32_t>(id));
+  // A vocabulary with more special tokens than table rows drafts over the
+  // full head.
+  if (specials.size() >= speculative::kDraftVocabExtraRows)
+    return true;
+  draft_plan_ =
+      speculative::PlanDraftVocab(prefix, vocab, std::move(specials), set);
+  draft_specials_ = static_cast<std::uint32_t>(draft_plan_.rows.size());
+  if (!device_->SetDraftVocab(prefix, draft_plan_.rows, {}, error_msg))
+    return false;
+  draft_subset_ = true;
+  // One line at load, so a run records what the draft head scores.
+  std::cerr << "[draft-vocab] prefix=" << prefix
+            << " static_rows=" << draft_plan_.rows.size()
+            << " set_ids=" << draft_plan_.set_ids
+            << " set_below_prefix=" << draft_plan_.set_prefix
+            << " set_rows=" << draft_plan_.set_rows
+            << " set_dropped=" << draft_plan_.set_dropped << '\n';
+  return true;
+}
+
 bool Model::InDraftSubset(std::int32_t token) const {
+  if (!draft_plan_.member.empty())
+    return token >= 0 &&
+           (static_cast<std::uint32_t>(token) < draft_plan_.prefix ||
+            (static_cast<std::size_t>(token) < draft_plan_.member.size() &&
+             draft_plan_.member[static_cast<std::size_t>(token)]));
   return token >= 0 && (static_cast<std::uint32_t>(token) < draft_prefix_ ||
                         tokenizer_->IsSpecialToken(
                             static_cast<tokenization::TokenId>(token)));
@@ -2109,9 +2202,23 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   const std::size_t room = ContextSize() - tokens_.size();
   const std::size_t cap =
       std::min<std::size_t>({max_tokens, room, exec.max_speculative()});
+  // Depth probe: past a limit of seven, a session decoding alone drafts up
+  // to its limit and verifies the chain wide (ForwardWide, segments of eight
+  // rows with the decode arithmetic), up to max_copy_rows(). Batched cycles
+  // (a deferred head) and copies keep the verifier width. At a limit of seven
+  // or less mtp_cap is cap. A seeded sampled request replays the same chains
+  // alone and in a batch (as its cost model keeps the configured count), so
+  // it drafts past seven only when no peer can ever batch with it.
+  const bool replayed = sampler.config().uses_random_sampling() &&
+                        sampler.config().seed >= 0 &&
+                        model_->DecodeConcurrency() > 1;
+  const std::size_t mtp_cap = MtpChainRows(
+      cap, std::min(max_tokens, room), model_->options_.max_draft_tokens,
+      exec.max_copy_rows(), MtpEnabled() && !defer_head && !replayed);
   if (exec.DynamicYarn() &&
-      !exec.SetYarnFactor(
-          *session_, exec.YarnLevelFor(tokens_.size() + cap + 1), error_msg)) {
+      !exec.SetYarnFactor(*session_,
+                          exec.YarnLevelFor(tokens_.size() + mtp_cap + 1),
+                          error_msg)) {
     return false;
   }
   // Head eligibility is speculative::DraftSubsetAllowed. Sampled cohorts are
@@ -2142,11 +2249,11 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   } else if (MtpEnabled() && cap > 1) {
     drafts = batch_drafts ? std::min<std::uint32_t>(*batch_drafts, cap - 1)
                           : draft_length_.Choose(
-                                static_cast<std::uint32_t>(cap - 1),
+                                static_cast<std::uint32_t>(mtp_cap - 1),
                                 static_cast<std::uint32_t>(tokens_.size()),
                                 pending->policy_concurrency);
     if (!batch_drafts && drafts != 0)
-      drafts = std::min<std::uint32_t>(static_cast<std::uint32_t>(cap - 1),
+      drafts = std::min<std::uint32_t>(static_cast<std::uint32_t>(mtp_cap - 1),
                                        model_->options_.max_draft_tokens);
   }
   const std::size_t width = (MtpEnabled() || d2) && cap > 1 ? 1 + drafts : cap;
@@ -2709,7 +2816,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
   if (D2Enabled())
     exec.ClearDflashFeatures(false);
   if (pending.chain.size() > exec.max_verify()) {
-    // A wide copy (PrepareDecode).
+    // A wide copy, or an MTP chain past eight rows (PrepareDecode).
     if (!pending.gpu_verification)
       verify_logits_.resize(std::max(
           verify_logits_.size(), pending.chain.size() * model_->VocabSize()));
