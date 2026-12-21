@@ -2710,6 +2710,8 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
       entry->durable.reset();
     }
     bool restored = bool(live);
+    // The restored RAM or disk checkpoint, for the acquire line (0 if none).
+    cache::CheckpointId selected;
     if (live) {
       request.cached = found.selected->boundary;
       request.reply_starts = std::move(reply_starts);
@@ -3054,6 +3056,9 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         }
         if (restored) {
           request.cached = candidate.boundary;
+          selected = candidate.checkpoint
+                         ? candidate.checkpoint->Id()
+                         : candidate.durable->Manifest().checkpoint;
           const std::lock_guard lock(impl_->mutex);
           entry->durable = candidate.durable;
         }
@@ -3117,7 +3122,10 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                                                     : "none") +
                      " selected_tokens=" + std::to_string(request.cached) +
                      " restored_bytes=" + std::to_string(request.restored) +
-                     " remapped_bytes=" + std::to_string(request.remapped));
+                     " remapped_bytes=" + std::to_string(request.remapped) +
+                     " checkpoint=" + std::to_string(selected.value) +
+                     " selection_reason=" +
+                     std::to_string(request.metrics.selection_reason));
     if (const auto estimate = impl_->resources->adapter->Cost())
       Logger::Info(
           "cache",

@@ -1014,6 +1014,262 @@ void ReuseProtectionLastsOneTurnover() {
            e.reason == RetentionReason::kByteCapacity;
   }));
 }
+void LastCopyOutlivesOtherCoveredRecords() {
+  // Covered records free only their fixed per-checkpoint cost. Another
+  // unreused conversation's covered records, its shallow history included,
+  // go before this conversation's last copy; this one's own shallow history
+  // still outlives that copy (UnreusedConversationKeepsItsStem).
+  PressureFixture f;
+  auto older = Conversation(1, 16);
+  const auto older_stem =
+      f.Add({older.begin(), older.begin() + 8}, RetentionPurpose::kHistory);
+  const auto older_leaf = f.Add(older);
+  auto newer = Conversation(2, 16);
+  const auto newer_stem =
+      f.Add({newer.begin(), newer.begin() + 8}, RetentionPurpose::kHistory);
+  const auto newer_mid = f.Add({newer.begin(), newer.begin() + 12});
+  const auto newer_leaf = f.Add(newer);
+  assert(f.Reclaim() == newer_mid && f.Reclaim() == newer_stem);
+  assert(f.Cached(older) == 16 && f.Cached(newer) == 16);
+  assert(f.Reclaim() == older_leaf && f.Reclaim() == older_stem);
+  assert(f.Reclaim() == newer_leaf);
+}
+void RotatingLongPromptsKeepTheirLastCopies() {
+  // Four distinct 33,962-token prompts in turn at the measured Flash-Next
+  // geometry: 133 MB of private state and window per checkpoint, 27,460
+  // bytes a token, and a 4.72 GB RAM budget. One deep copy of each, about
+  // 1.07 GB, fits; all their grid points and retry copies do not. Every
+  // warm turn restores at least its stable boundary, as with three prompts.
+  constexpr std::size_t kFixed = 133'029'792, kRow = 27'460;
+  constexpr std::size_t kBudget = 4'721'733'632;
+  constexpr Rows kPrompt = 33'962, kStable = 33'956;
+  static constexpr std::array<ComponentDescriptor, 2> kMeasured{
+      {{{1}, 1, ComponentKind::kAppendRows, kRow, 2048, 0},
+       {{2}, 1, ComponentKind::kPrivateState, 0, 0, kFixed}}};
+  struct NoMutation final : MutationGuard {
+    void BeforeOverwrite(ComponentId, Rows, Rows) override {}
+    void BeforeRelease(ComponentId, Rows, Rows) noexcept override {}
+  };
+  for (const std::size_t prompts : {3U, 4U}) {
+    ResourceLedger ledger({kBudget, kBudget, 0, 0});
+    {
+      FakeAdapter adapter;
+      NoMutation guard;
+      auto slot = adapter.CreateSlot(guard);
+      PrefixIndex index(ledger);
+      index.Register({1}, kMeasured);
+      RetentionPolicy policy(ledger, index);
+      for (int round = 0; round < 4; ++round)
+        for (std::size_t p = 0; p < prompts; ++p) {
+          std::vector<Token> tokens(kPrompt);
+          for (Rows i = 0; i < kPrompt; ++i)
+            tokens[i] = static_cast<Token>((p + 1) * 100'000 + i);
+          auto lookup =
+              index.Lookup({{1}, tokens, InputIdentity(kPrompt), kStable});
+          const Rows reused = lookup.selected ? lookup.selected->boundary : 0;
+          assert(!round || reused >= kStable);
+          CheckpointId source;
+          auto history = lookup.selected
+                             ? ExecutionHistory::Restored(
+                                   ledger, *lookup.selected->checkpoint)
+                             : ExecutionHistory::Cold(ledger, kMeasured, {1});
+          if (lookup.selected) {
+            source = lookup.selected->checkpoint->Id();
+            policy.Touch(source);
+          }
+          std::vector<Rows> retained;
+          for (const auto& c : lookup.candidates)
+            retained.push_back(c.boundary);
+          lookup = {};
+          // The server's plan: no learned points, its budget's grid limit.
+          const auto captures =
+              PlanCaptures(adapter, *slot,
+                           {kPrompt, reused, kStable, 0, true, false, retained,
+                            GridLimit(kBudget, kFixed)});
+          for (const auto& capture : captures) {
+            const auto prefix =
+                std::span<const Token>(tokens).first(capture.boundary);
+            const std::vector<ComponentPosition> positions{
+                {{1}, prefix.size()}, {{2}, prefix.size()}};
+            RetentionRequest request{prefix,
+                                     {1},
+                                     {},
+                                     capture.purpose == CheckpointPurpose::kGrid
+                                         ? RetentionPurpose::kHistory
+                                     : capture.boundary == kPrompt
+                                         ? RetentionPurpose::kRetry
+                                         : RetentionPurpose::kContinuation,
+                                     std::min<Rows>(kStable, prefix.size()),
+                                     source};
+            request.new_payload_bytes = history.NewPayloadBytes(positions);
+            request.reused = reused != 0;
+            request.reused_tokens = reused;
+            (void)policy.Admit(request, [&] {
+              return history.Capture(
+                  {prefix, InputIdentity(prefix.size()), positions,
+                   capture.purpose, 3},
+                  [&](const PayloadRequest& r) {
+                    auto pool =
+                        ledger.Reserve(ResourceCategory::kBackingFree, r.bytes)
+                            .Convert();
+                    return Payload::Committed(
+                        pool.ReserveBacking(r.category).Convert(),
+                        std::make_shared<int>(0));
+                  });
+            });
+          }
+          assert(ledger.Snapshot().total_bytes <= kBudget);
+        }
+    }
+    assert(ledger.Snapshot().total_bytes == 0);
+  }
+}
+void OwnGridPointsGoBeforeAnotherLastCopy() {
+  // A turn's grid points are protected from its later captures, but not at
+  // the price of another conversation's last copy: the capture in flight
+  // covers them. The uncovered one goes first, then the shared stem, then,
+  // with none of the turn's own left, the other conversation's leaf.
+  // Long prompts: below 4,096 tokens the turn's boundaries win instead
+  // (CurrentTurnKeepsItsEditBoundaries).
+  PressureFixture f(1ULL << 32);
+  auto other = Conversation(1, 8192);
+  const auto other_leaf = f.Add(other);
+  auto mine = Conversation(2, 8192);
+  const auto stem =
+      f.Add({mine.begin(), mine.begin() + 2048}, RetentionPurpose::kHistory);
+  const auto mid =
+      f.Add({mine.begin(), mine.begin() + 4096}, RetentionPurpose::kHistory);
+  const std::array<CheckpointId, 2> edits{stem, mid};
+  RetentionRequest capture{mine, {1}, {}, RetentionPurpose::kContinuation};
+  capture.protected_checkpoints = edits;
+  const auto reclaim = [&] {
+    assert(f.policy.Reclaim(capture));
+    return f.log.events.back().checkpoint;
+  };
+  assert(reclaim() == mid && reclaim() == stem);
+  assert(f.Cached(other) == 8192);
+  assert(reclaim() == other_leaf);
+  // A protected boundary off the incoming prompt's path stays protected.
+  PressureFixture g(1ULL << 32);
+  const auto leaf = g.Add(other);
+  const auto elsewhere =
+      g.Add(Conversation(3, 4096), RetentionPurpose::kHistory);
+  const std::array<CheckpointId, 1> off_path{elsewhere};
+  capture.protected_checkpoints = off_path;
+  assert(g.policy.Reclaim(capture));
+  assert(g.log.events.back().checkpoint == leaf);
+}
+void RotatingLongPromptsKeepTheirLastCopiesInTheServersPool() {
+  // The served cache at four distinct 33,960-token prompts (item 94.19):
+  // payloads take whole 64 KiB pages of a pool that ContinuationLayout's
+  // BackingPlan sizes at nine tenths of the 5,148,499,968-byte budget, and
+  // each turn's grid points are protected from its later captures. Four
+  // last copies fill that pool but for about two private states, so the
+  // cold turn's protected grid points used to evict another prompt's last
+  // copy every round. Every warm turn now restores its stable boundary.
+  constexpr std::size_t kFixed = 133'029'792, kRow = 27'460;
+  constexpr std::size_t kBudget = 5'148'499'968, kPage = 65'536;
+  constexpr Rows kPrompt = 33'960, kStable = 33'952;
+  static constexpr std::array<ComponentDescriptor, 4> kServed{
+      {{{1}, 1, ComponentKind::kAppendRows, 4, 256, 0},
+       {{3}, 1, ComponentKind::kAppendRows, kRow - 68, 256, 0},
+       {{4}, 1, ComponentKind::kAppendRows, 64, 1024, 0},
+       {{2}, 1, ComponentKind::kPrivateState, 0, 0, kFixed}}};
+  constexpr std::size_t kPool =
+      ((kBudget - (4ULL << 20)) / 10 * 9 - 4096) / (kPage + 1024) * kPage;
+  struct NoMutation final : MutationGuard {
+    void BeforeOverwrite(ComponentId, Rows, Rows) override {}
+    void BeforeRelease(ComponentId, Rows, Rows) noexcept override {}
+  };
+  for (const std::size_t prompts : {3U, 4U}) {
+    auto used = std::make_shared<std::size_t>(0);
+    ResourceLedger ledger({kBudget, kBudget, 0, 0});
+    {
+      FakeAdapter adapter;
+      NoMutation guard;
+      auto slot = adapter.CreateSlot(guard);
+      PrefixIndex index(ledger);
+      index.Register({1}, kServed);
+      RetentionPolicy policy(ledger, index);
+      for (int round = 0; round < 4; ++round)
+        for (std::size_t p = 0; p < prompts; ++p) {
+          std::vector<Token> tokens(kPrompt);
+          for (Rows i = 0; i < kPrompt; ++i)
+            tokens[i] = static_cast<Token>((p + 1) * 100'000 + i);
+          auto lookup =
+              index.Lookup({{1}, tokens, InputIdentity(kPrompt), kStable});
+          const Rows reused = lookup.selected ? lookup.selected->boundary : 0;
+          assert(!round || reused >= kStable);
+          CheckpointId source;
+          auto history = lookup.selected
+                             ? ExecutionHistory::Restored(
+                                   ledger, *lookup.selected->checkpoint)
+                             : ExecutionHistory::Cold(ledger, kServed, {1});
+          if (lookup.selected) {
+            source = lookup.selected->checkpoint->Id();
+            policy.Touch(source);
+          }
+          std::vector<Rows> retained;
+          for (const auto& c : lookup.candidates)
+            retained.push_back(c.boundary);
+          lookup = {};
+          const auto captures =
+              PlanCaptures(adapter, *slot,
+                           {kPrompt, reused, kStable, 0, true, false, retained,
+                            GridLimit(kBudget, kFixed)});
+          std::vector<CheckpointId> edits;
+          for (const auto& capture : captures) {
+            const auto prefix =
+                std::span<const Token>(tokens).first(capture.boundary);
+            std::vector<ComponentPosition> positions;
+            for (const auto& d : kServed)
+              positions.push_back({d.id, prefix.size()});
+            const auto purpose = capture.purpose == CheckpointPurpose::kGrid
+                                     ? RetentionPurpose::kHistory
+                                 : capture.boundary == kPrompt
+                                     ? RetentionPurpose::kRetry
+                                     : RetentionPurpose::kContinuation;
+            RetentionRequest request{prefix,
+                                     {1},
+                                     {},
+                                     purpose,
+                                     std::min<Rows>(kStable, prefix.size()),
+                                     source};
+            request.new_payload_bytes = history.NewPayloadBytes(positions);
+            request.reused = reused != 0;
+            request.reused_tokens = reused;
+            request.protected_checkpoints = edits;
+            std::shared_ptr<const Checkpoint> admitted;
+            const bool kept = policy.Admit(request, [&] {
+              admitted = history.Capture(
+                  {prefix, InputIdentity(prefix.size()), positions,
+                   capture.purpose, 3},
+                  [&](const PayloadRequest& r) {
+                    const auto bytes = (r.bytes + kPage - 1) / kPage * kPage;
+                    if (*used + bytes > kPool)
+                      throw ResourceExhausted();
+                    auto pool =
+                        ledger.Reserve(ResourceCategory::kBackingFree, bytes)
+                            .Convert();
+                    *used += bytes;
+                    return Payload::Committed(
+                        pool.ReserveBacking(r.category).Convert(),
+                        std::shared_ptr<int>(new int(0), [used, bytes](int* x) {
+                          *used -= bytes;
+                          delete x;
+                        }));
+                  });
+              return admitted;
+            });
+            if (kept && purpose == RetentionPurpose::kHistory)
+              edits.push_back(admitted->Id());
+          }
+          assert(*used <= kPool);
+        }
+    }
+    assert(ledger.Snapshot().total_bytes == 0 && *used == 0);
+  }
+}
 void RecordSourceReplacement() {
   for (const bool preserve : {true, false}) {
     Fixture f(1);
@@ -1747,6 +2003,10 @@ int main() {
   ForkedParentOutlivesItsChildren();
   ReusedRetryProtectionExpiresAfterOneTurnover();
   ReuseProtectionLastsOneTurnover();
+  LastCopyOutlivesOtherCoveredRecords();
+  RotatingLongPromptsKeepTheirLastCopies();
+  OwnGridPointsGoBeforeAnotherLastCopy();
+  RotatingLongPromptsKeepTheirLastCopiesInTheServersPool();
   RecordSourceReplacement();
   FullOptionalExactReplacement();
   FailureAndReplay();
