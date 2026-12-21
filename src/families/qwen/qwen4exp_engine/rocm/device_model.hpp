@@ -273,6 +273,21 @@ public:
   /// compact copy, and the token ID -> compact row map.
   struct HeadTrim {
     DeviceTensor head;                     ///< rows = padded compact rows
+    /// The compact copy is of the Q6_K head (output_q6k(), Qwen4-35B-A3B's
+    /// UD-Q4_K_XL), projected and re-read by the Q6_K head kernels; else of
+    /// a Q8_0 output() (Flash-Next, Qwen4's UD-Q8_K_XL).
+    bool q6k{false};
+    /// The compact projection and the fallback run the head's own kernel
+    /// over chosen rows (Q6_K always; a Q8_0 head unless the model takes the
+    /// fused fallback, ModelTraits::head_trim_fused_fallback): every scored
+    /// or re-read row gets the full head's bits at the same width. A Q8_0
+    /// head on this path keeps the full head for calls past kVecBatch rows,
+    /// whose kernels differ.
+    bool rows_kernel{false};
+    /// The MTP draft reads the compact rows too (ModelTraits::
+    /// head_trim_drafts_compact; Flash-Next); else it keeps its own draft
+    /// tables and only the target head is trimmed (Qwen4-35B-A3B).
+    bool draft{true};
     const std::int32_t* inverse{nullptr};  ///< device, vocab entries
     const std::int32_t* ids{nullptr};      ///< device, compact row -> token ID
     std::uint32_t scored{0};               ///< compact rows that are real
@@ -307,6 +322,15 @@ public:
                                  std::string* error_msg);
   /// Turns the head's device-side timing on (default off); needs SetHeadTrim.
   void SetHeadTrimTiming(bool on) noexcept { head_trim_.timing = on; }
+  /// Whether the MTP draft reads the compact rows (default yes); needs
+  /// SetHeadTrim.
+  void SetHeadTrimDraft(bool on) noexcept { head_trim_.draft = on; }
+  /// The Q8_0 fallback: Flash-Next's fused quantize-and-read kernels (with
+  /// the second tier), or the head's own kernel over chosen rows. A Q6_K
+  /// head always takes the latter. Needs SetHeadTrim; before the tier.
+  void SetHeadTrimFusedFallback(bool on) noexcept {
+    head_trim_.rows_kernel = head_trim_.q6k || !on;
+  }
   /// Turns the fallback's measurement counters on (default off); needs
   /// SetHeadTrim.
   void SetHeadTrimCounters(bool on) noexcept { head_trim_.counters = on; }

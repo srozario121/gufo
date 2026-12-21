@@ -63,6 +63,24 @@ int qwen4exp_mmq_q6_K_head_wmma_preq(const void* W, const void* X_q8, float* out
                                      int M, int N, int K, hipStream_t stream);
 // Rows per qwen4exp_mmq_q6_K_head_wmma_preq launch (32).
 int qwen4exp_mmq_q6_K_head_rows(void);
+// The same projection over chosen weight rows (the trimmed head's fallback,
+// qwen4exp_engine/head_trim.hpp): slot b reads row row_ids[b] (null: row b)
+// of W, M slots in all; only inputs j with flags[j] != 0 (null: all) are
+// written, and row r of input j lands at out[j * stride_out + r]. A row's
+// value is the one qwen4exp_mmq_q6_K_dense_vec_preq computes, bit for bit.
+// The trimmed head over a Q8_0 head, 1-8 caller-quantized rows, as
+// qwen4exp_mmq_q6_K_dense_vec_rows: a row's value is the one
+// qwen4exp_mmq_q8_0_dense_vec_preq computes for an ungated head of >= 256
+// rows and 1-8 inputs.
+int qwen4exp_mmq_q8_0_dense_vec_rows(const void* W, const void* X_q8,
+                                     float* out, int M, int N, int K,
+                                     int stride_out, const int32_t* row_ids,
+                                     const int32_t* flags, hipStream_t stream);
+
+int qwen4exp_mmq_q6_K_dense_vec_rows(const void* W, const void* X_q8,
+                                     float* out, int M, int N, int K,
+                                     int stride_out, const int32_t* row_ids,
+                                     const int32_t* flags, hipStream_t stream);
 
 // One caller-quantized row of the Q4_K draft head through its two-bit
 // sketch (mul_mat_vec_q4k_sketch_dispatch): rows within `margin` of the
