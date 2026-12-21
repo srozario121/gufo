@@ -826,8 +826,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   for (void*& slot : s.x_q8) {
     slot = Alloc<std::uint8_t>(
         a,
-        qwen4exp_mmq_q8_1_bytes(q8_rows,
-                                static_cast<int>(model.max_q8_cols())),
+        qwen4exp_mmq_q8_1_bytes(q8_rows, static_cast<int>(model.max_q8_cols())),
         error_msg);
   }
   s.head_q8 = Alloc<std::uint8_t>(
@@ -1920,8 +1919,7 @@ bool Executor::HeadRows(const DeviceTensor& w, const float* x, float* out,
       void* slot = s_.x_q8[q8_slot_];
       q8_slot_ ^= 1u;
       if (qwen4exp_mmq_quantize_q8_1(src, slot, static_cast<int>(rows),
-                                     static_cast<int>(w.cols),
-                                     stream_) != 0) {
+                                     static_cast<int>(w.cols), stream_) != 0) {
         AssignError(error_msg, "activation quantization failed");
         return false;
       }
@@ -1955,12 +1953,11 @@ const std::int32_t* Executor::HeadFallbackPassRows(const float* x, float* out,
   const auto* trim = model_->head_trim();
   const auto& full = trim->q6k ? model_->output_q6k() : model_->output();
   const std::uint32_t vocab = full.rows;
-  const bool ok =
-      trim->skip_scored
-          ? HeadRows(full, x, out, rows, vocab, trim->unscored,
-                     trim->n_unscored, head_flags_, nullptr)
-          : HeadRows(full, x, out, rows, vocab, nullptr, vocab, head_flags_,
-                     nullptr);
+  const bool ok = trim->skip_scored
+                      ? HeadRows(full, x, out, rows, vocab, trim->unscored,
+                                 trim->n_unscored, head_flags_, nullptr)
+                      : HeadRows(full, x, out, rows, vocab, nullptr, vocab,
+                                 head_flags_, nullptr);
   return ok ? head_flags_ : nullptr;
 }
 

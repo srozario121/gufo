@@ -1725,6 +1725,9 @@ bool DeviceModel::SetHeadTrim(std::span<const std::int32_t> ids,
   head_trim_.q6k = q6k;
   head_trim_.rows_kernel = q6k;
   head_trim_.head.rows = padded_rows;
+  // A packed copy (DeviceTensor::c12) would be the full head's rows.
+  head_trim_.head.c12 = nullptr;
+  head_trim_.head.c12_side = nullptr;
   head_trim_.inverse = static_cast<const std::int32_t*>(inverse_map);
   head_trim_.ids = static_cast<const std::int32_t*>(id_map);
   head_trim_.scored = static_cast<std::uint32_t>(ids.size());

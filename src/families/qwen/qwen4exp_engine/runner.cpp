@@ -121,7 +121,6 @@ void AddHeadTrimCounters(const Qwen4expModel& model,
     });
 }
 
-
 /// The drafter's and the verifier's host wall time over one decode step
 /// (SpeculativeStats::draft_ns, verify_ns) and the drafter's name, for the
 /// request's completed log line, when the model reports drafter timing
