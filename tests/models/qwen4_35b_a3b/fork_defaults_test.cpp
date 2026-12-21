@@ -24,6 +24,9 @@ int main() {
     // Blocking compute streams, as upstream (executor Options default).
     Require(!traits.non_blocking_compute_streams(),
             "Qwen4 compute streams must stay blocking");
+    // No drafter timing on the completed log line, as upstream.
+    Require(!traits.reports_drafter_timing(),
+            "Qwen4 must not report drafter timing");
     std::cout << "qwen4_35b_a3b fork defaults: upstream behaviour\n";
     return 0;
   } catch (const std::exception& e) {
