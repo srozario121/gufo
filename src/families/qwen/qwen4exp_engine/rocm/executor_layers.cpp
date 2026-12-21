@@ -484,10 +484,9 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
   }
   const bool same_shape = a.type == b.type && a.rows == b.rows &&
                           a.cols == b.cols && a.experts == b.experts;
-  // Past eight rows (a 9-16-row verification, Options::wide16_verification)
-  // only Q4_K groups the rows per expert with the eight-row arithmetic; Moe
-  // runs other formats in eight-row pieces. At most eight rows (every pass
-  // of a model without it) the choice is upstream's.
+  // A 9-16-row verification (Options::wide16_verification) brings only Q4_K
+  // here past eight rows: DefaultMoeFfn runs its other formats in eight-row
+  // pieces.
   if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
       (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
        a.type == GgmlType::kQ6_K || a.type == GgmlType::kQ8_0)) {
@@ -2288,12 +2287,12 @@ bool Executor::DefaultMoeFfn(const DeviceLayer& l,
       throw;
     }
   }
-  if (!MatrixRows(n_tokens) && n_tokens > kVecBatch &&
+  if (verify_segment_count_ > 1 && n_tokens > kVecBatch &&
       l.ffn_gate_exps.type != GgmlType::kQ4_K) {
     // A 9-16-row verification whose routed experts are not Q4_K: eight-row
     // pieces, each with an ordinary verification's routed arithmetic (as
-    // MoeBatch runs them). Never reached without Options::wide16_verification
-    // (vector_rows stays at kVecBatch).
+    // MoeBatch runs them). Only such a pass has segments; batched passes keep
+    // their own route.
     const auto base = s_;
     for (std::uint32_t r = 0; r < n_tokens; r += kVecBatch) {
       UseScratch(RowScratch(base, r));

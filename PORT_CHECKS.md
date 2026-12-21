@@ -1,4 +1,46 @@
-# PORT_CHECKS: the fork's served line on v0.41.0 (branch ai-sdlc/v0.41.0-port)
+# PORT_CHECKS: the fork's served line on v0.44.0 (branch ai-sdlc/v0.44.0-port)
+
+Base v0.44.0 (6162ae2b8). Source: the 53 commits of v0.41.0..95c11f34d, replayed as nine
+contiguous squashes, then upstream #2317 (1349fdae0). Done 2026-12-21 with git and text
+edits only: **nothing below has been compiled, formatted or run.**
+
+## Choices a reviewer should check
+
+- **Pooling.** v0.44.0 pools completed index blocks on every pass, before the sparse budget
+  too. Each segment of the one-pass 9-16-row verification now does the same (executor_passes.cpp).
+- **Rollback width.** max_verify (upstream, grammar rows without a drafter) bounds the rollback
+  depth; max_verify_rows() is ours and bounds the 9-16-row pass.
+- **ForwardWide instead of the 9-16-row pass** for a session with a request adapter plan, for
+  TP=2 and for models with output hooks: WideVerifyMixer projects the outputs itself.
+- **Trimmed head** goes through TargetHead at every target site, the batched checkpoint heads
+  included. Refused with LoRA, steering and TP=2. The adapter check rejects nonfinite logits
+  and the trim writes -infinity.
+- **Trimmed head over a Q6_K output head is refused.** v0.44.0 scores that head on int8 WMMA
+  in another summation order; the fallback kernel (qwen4exp_mmq_q6_K_dense_vec_rows) copies
+  the older one, so its rows would not be the full head's. The Q8_0 head kernel is unchanged.
+- **Graph keys.** Upstream's steering bit is 37; the head mode moved to bits 38-39.
+- **Deferred frontier rows** (upstream) share the pinned staging buffer with the lazy head
+  reads, which now flush them first.
+- **Eight-row expert pieces** are keyed to an active 9-16-row pass, so batched Q5_K/Q6_K
+  decode keeps upstream's route.
+- **#2317's cache charge** is 69555 bytes here (69495 on gfx1151), not upstream main's 69563:
+  derived from v0.44.0's own constant, not measured.
+
+## Not carried
+
+- Packed F16 (ai-sdlc/e6-packed-f16-port): never one of the 53. Upstream's C12 copies cover it.
+- #2277 (ee3b22d61): rewrites the Q8_0 head the trimmed head reads.
+
+## Still to run
+
+Configure and CPU build; clang-format; CPU ctest (mtp_depth, decode_switches, head_trim,
+retention replay, component_text_cache); tools/ci/kernel-resources.json for the added
+kernels; then on the GPU wide_verification (with and without GUFO_DISABLE_WIDE16, lazy head),
+routed_wmma_ops, f16_projection_ops, decode_switch_session, depth_session, wide_copy_cap.
+
+---
+
+# Record of the v0.41.0 port: the fork's served line on v0.41.0 (branch ai-sdlc/v0.41.0-port)
 
 Working file: drop it before any PR. Plan: `~/.cache/port041/PLAN.md` (groups
 A-I). Source: v0.40.0..ai-sdlc/v0.40.0-cand (9fb30e11, 53 patches), then the
