@@ -1918,6 +1918,7 @@ struct TextGenerationScheduler::Impl {
           (request->preview_token.has_value() ? 1 : 0);
       const auto step = request->runner_request.DecodeStep(remaining);
       RecordDecodeStepDrafts(*request, step);
+      AddDrafterTiming(step, &request->result);
 
       CheckPreviewResult(request, step);
       for (const auto& selection : step.selections) {
@@ -2234,6 +2235,7 @@ struct TextGenerationScheduler::Impl {
                                                 : "serial-fallback");
       }
       RecordDecodeStepDrafts(*item.request, step);
+      AddDrafterTiming(step, &item.request->result);
 
       bool published = true;
       try {
