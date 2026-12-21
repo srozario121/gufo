@@ -21,6 +21,8 @@ static_assert(kBatchSessions * kDecodeRows <=
               hip::kLoraScratchFloats / hip::kLowRankMaxRank);
 // A batched speculative chain snapshots its proper prefixes in RollbackRows.
 static_assert(kDecodeRows - 1 <= kMaxRollbackRows);
+static_assert(kDecodeRows == kMaxRollbackRows + 1,
+              "SpeculativeRollbackDepth is the eight-row segment's");
 static_assert(kBatchSessions * kDecodeRows <= Executor::kHookParkedRows,
               "a batched decode inside a layer hook must fit the parked rows");
 
@@ -1247,6 +1249,14 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       (wide && items.size() != 1)) {
     return Fail(error, "decode batch must contain 1..8 sessions");
   }
+  // A wide chain's first segment needs all seven rollback rows, which only
+  // the eight-row verifier grants (WideCopyAllowed; PrepareDecode keeps
+  // copies at the verifier width below it).
+  if (wide && !WideCopyAllowed(options_.max_speculative)) {
+    return Fail(error,
+                "wide verification needs the eight-row verifier (a draft "
+                "limit of seven or more)");
+  }
   // Batched GatedDeltaNet launches chain each request's recurrent state as
   // the single-request decode route does (GdnBatchItem::ring); every other
   // pass reads the recurrent state as it is.
@@ -1334,11 +1344,10 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       item.session->PreserveSnapshots(item.session->position_,
                                       item.session->mtp_.position);
     if (item.speculative &&
-        !EnsureRollback(
-            *item.session,
-            static_cast<std::uint32_t>(
-                std::min<std::size_t>(item.tokens.size(), kDecodeRows) - 1),
-            error))
+        !EnsureRollback(*item.session,
+                        SpeculativeRollbackDepth(
+                            static_cast<std::uint32_t>(item.tokens.size())),
+                        error))
       return false;
   }
   // A wide chain's later segments roll back through executor-owned rows.

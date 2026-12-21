@@ -2467,8 +2467,12 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // weights once for every row. The width grows only while whole copies
   // are accepted, so a copy that diverges costs at most the last width.
   // Sampled requests qualify when nothing replays them (no seed) and their
-  // rows verify compactly on the device.
+  // rows verify compactly on the device. Only the eight-row verifier (a draft
+  // limit of seven or more) verifies wide: below it a wide copy's first
+  // segment would need more rollback rows than the verifier width grants
+  // (WideCopyAllowed), so copies keep the verifier width.
   pending->wide = !defer_head && pending->lookup_cap != 0 &&
+                  rocm::WideCopyAllowed(exec.max_speculative()) &&
                   (gpu_greedy || (sampled && sampler.config().seed < 0 &&
                                   rocm::Executor::CanCompactWideVerification(
                                       sampler, exec.max_copy_rows())));
