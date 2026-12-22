@@ -679,11 +679,11 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                          ? model_->head_trim()
                          : nullptr;
   const auto rows_of = [&](std::uint32_t i) {
-    return static_cast<std::uint32_t>(trim != nullptr         ? trim->scored
-                                      : slot[i] < subset_rows
-                                          ? prefix + items[i].session->mtp_
-                                                         .draft_table_rows
-                                          : vocab);
+    return static_cast<std::uint32_t>(
+        trim != nullptr ? trim->scored
+        : slot[i] < subset_rows
+            ? prefix + items[i].session->mtp_.draft_table_rows
+            : vocab);
   };
   const auto logits_of = [&](std::uint32_t i) {
     if (trim != nullptr)

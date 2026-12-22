@@ -2690,9 +2690,8 @@ bool Executor::DefaultMtpHead(const DeviceMixer& head, const float* res,
       trim != nullptr ? trim->ids
                       : (draft != nullptr ? draft->mtp_.draft_ids : nullptr);
   const std::uint32_t remap_rows =
-      trim != nullptr
-          ? trim->scored
-          : (draft != nullptr ? draft->mtp_.draft_table_rows : 0);
+      trim != nullptr ? trim->scored
+                      : (draft != nullptr ? draft->mtp_.draft_table_rows : 0);
   const auto count = std::min<std::uint32_t>(rows, kMtpCandidates);
   if (candidates) {
     MtpTopCandidates(logits, s_.mtp_ids, s_.mtp_scratch_ids, s_.mtp_scores,

@@ -17,9 +17,8 @@
 namespace gufo::models::qwen4exp {
 
 bool Model::SupportsTextLora() const noexcept {
-  return text_lora_traversal_ && !weights_->hadamard_folded &&
-         !head_trimmed_ && options_.tp_communicator == nullptr &&
-         traits().TextLoraSites().Any();
+  return text_lora_traversal_ && !weights_->hadamard_folded && !head_trimmed_ &&
+         options_.tp_communicator == nullptr && traits().TextLoraSites().Any();
 }
 
 ext::TextLoraRegistration Model::RegisterLora(const std::string& path) {

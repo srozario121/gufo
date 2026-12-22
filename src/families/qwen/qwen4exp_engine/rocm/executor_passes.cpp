@@ -211,8 +211,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   head_last_x_ = s_.mixed;
   head_last_out_ = s_.logits;
   head_last_rows_ = n_logits;
-  if (n_logits > n - lead ||
-      (n_logits > options_.max_logit_rows && !wide16)) {
+  if (n_logits > n - lead || (n_logits > options_.max_logit_rows && !wide16)) {
     AssignError(error_msg, "requested logit rows exceed the batch or limit");
     return false;
   }
@@ -425,14 +424,13 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                      session.position_ >= session.VisionLayout().PrefixLength();
   for (std::uint32_t s = 0; graph && s < verify_segment_count_; ++s)
     verify_segments_[s].pool = verify_segments_[s].graph_pool;
-  const std::uint64_t key = static_cast<std::uint64_t>(n) |
-                            (static_cast<std::uint64_t>(n_logits) << 16) |
-                            (static_cast<std::uint64_t>(speculative) << 32) |
-                            (static_cast<std::uint64_t>(sparse) << 33) |
-                            (std::uint64_t{logits != nullptr} << 34) |
-                            (std::uint64_t{chain} << 36) |
-                            (std::uint64_t{fused_steer} << 37) |
-                            (std::uint64_t{head_mode} << 38);
+  const std::uint64_t key =
+      static_cast<std::uint64_t>(n) |
+      (static_cast<std::uint64_t>(n_logits) << 16) |
+      (static_cast<std::uint64_t>(speculative) << 32) |
+      (static_cast<std::uint64_t>(sparse) << 33) |
+      (std::uint64_t{logits != nullptr} << 34) | (std::uint64_t{chain} << 36) |
+      (std::uint64_t{fused_steer} << 37) | (std::uint64_t{head_mode} << 38);
   if (fused_steer &&
       session.steer_graph_identity_ != plan->SteeringGraphIdentity()) {
     for (auto it = session.graphs_.begin(); it != session.graphs_.end();) {

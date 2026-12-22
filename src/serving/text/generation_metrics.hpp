@@ -118,6 +118,7 @@ struct TextMetrics {
 
   /// Adds one request's plain runner counter sums to their totals.
   void AddRunnerCounters(const std::vector<ext::TextRunnerCounter>& counters);
+
 private:
   struct SlotFamilies {
     core::metrics::Family<core::metrics::Counter> prompt_tokens;

@@ -5,11 +5,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <gufo/ext/experimental/device_lora.hpp>
+#include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/host.hpp>
 #include <gufo/ext/host_budget.hpp>
-#include <fstream>
-#include <gufo/ext/gguf_reader.hpp>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -2967,8 +2967,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
   if (D2Enabled())
     exec.ClearDflashFeatures(false);
   if (pending.chain.size() > exec.max_speculative() &&
-      pending.chain.size() <= exec.max_verify_rows(*session_) &&
-      MtpEnabled()) {
+      pending.chain.size() <= exec.max_verify_rows(*session_) && MtpEnabled()) {
     // A wide copy or an MTP chain of 9-16 rows: one Forward pass (item 94),
     // with ForwardWide's segments and rows. max_verify_rows() is
     // max_speculative() without Options::wide16_verification, so only
