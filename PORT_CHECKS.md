@@ -2,7 +2,7 @@
 
 Base v0.44.0 (6162ae2b8). Source: the 53 commits of v0.41.0..95c11f34d, replayed as nine
 contiguous squashes, then upstream #2317 (1349fdae0). Done 2026-12-21 with git and text
-edits only: **nothing below has been compiled, formatted or run.**
+edits only. What has been compiled and run since is recorded in the port's own notes.
 
 ## Choices a reviewer should check
 
@@ -25,6 +25,12 @@ edits only: **nothing below has been compiled, formatted or run.**
   decode keeps upstream's route.
 - **#2317's cache charge** is 69555 bytes here (69495 on gfx1151), not upstream main's 69563:
   derived from v0.44.0's own constant, not measured.
+- **Deliberate difference from upstream: cache retention.** Under byte pressure, while a
+  short request is fresh, upstream #1938 keeps a reused conversation's covered checkpoints
+  ahead of an idle conversation's last copy. The fork keeps the last copy (item 94.19, served
+  since v0.41.0): losing it costs that conversation a full prefill. The reused conversation's
+  newest checkpoint outlives both. Upstream's test ReusedTurnLiftsItsCoveredHistory is changed
+  to expect this; it fails without the change.
 
 ## Not carried
 
