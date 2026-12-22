@@ -645,8 +645,14 @@ void ReusedTurnLiftsItsCoveredHistory() {
   f.Turnover(100);
   const auto idle = f.Add(Conversation(2, 16));
   const auto shorter = f.Add(Conversation(3, 7));
-  assert(f.Reclaim({shorter, turn}) == idle);
-  assert(f.Reclaim({shorter, turn}) == stem);
+  // The fork differs from upstream here. Upstream (#1938): the reused turn
+  // lifts its covered stem too, so the idle conversation goes first. The fork
+  // (LastCopyOutlivesOtherCoveredRecords): an idle conversation's last copy
+  // outlives another conversation's covered records, so the stem goes first.
+  // Under both, the reused turn, which the next one resumes from, goes last.
+  assert(f.Reclaim({shorter}) == stem);
+  assert(f.Reclaim({shorter}) == idle);
+  assert(f.Reclaim({shorter}) == turn);
 }
 // A window is a fixed cost per checkpoint, like private state: conversations
 // whose window outweighs eight times their rows give way first. Rows of 64
