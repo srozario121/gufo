@@ -313,6 +313,12 @@ add_test(NAME qwen4exp.invalid_expert_routing
   COMMAND qwen4exp_wide_verification_test --invalid-router-only)
 set_tests_properties(qwen4exp.invalid_expert_routing PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;rdna35")
+# Every Q8_1 row buffer of the vector routes holds the widest verification
+# (16 rows with wide16): sizes only, no pass runs.
+add_test(NAME qwen4exp.q8_row_capacity
+  COMMAND qwen4exp_wide_verification_test --q8-row-capacity-only)
+set_tests_properties(qwen4exp.q8_row_capacity PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;rdna35")
 # GUFO_DISABLE_WIDE16=1 (item 94, Flash-Next's Options::wide16_verification):
 # Forward keeps eight verification rows and every longer chain keeps
 # ForwardWide; the wide checks still pass.

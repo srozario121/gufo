@@ -29,6 +29,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
+#include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
@@ -299,6 +300,35 @@ struct ExecutorTestAccess {
                                               : "executor stream is not the "
                                                 "upstream blocking default");
     }
+  }
+  /// The vector routes write one Q8_1 row per token of a pass, so each of
+  /// their buffers must hold the widest verification. Asked of HIP: an overrun
+  /// can land in a neighbouring allocation and go unnoticed by every output
+  /// check. Returns the number of buffers that are too small.
+  static int CheckQ8RowCapacity(const Executor& exec) {
+    const auto& c = exec.config();
+    const auto& s = exec.s_;
+    const auto rows = static_cast<int>(exec.max_verify_rows());
+    int failures = 0;
+    const auto check = [&](const char* name, void* buffer, std::size_t cols) {
+      const std::size_t need =
+          qwen4exp_mmq_q8_1_bytes(rows, static_cast<int>(cols));
+      std::size_t size = 0;
+      if (buffer == nullptr || hipMemPtrGetInfo(buffer, &size) != hipSuccess)
+        throw std::runtime_error(std::string(name) + ": size unavailable");
+      const bool fits = size >= need;
+      std::cout << "q8 rows " << name << ": " << size << " bytes, " << rows
+                << " rows need " << need << (fits ? "" : " TOO SMALL") << '\n';
+      failures += !fits;
+    };
+    for (void* slot : s.x_q8)
+      check("x_q8", slot, exec.model_->max_q8_cols());
+    check("xn_q8_1", s.xn_q8_1, c.HcDim());
+    check("lo_q8_1", s.lo_q8_1, c.hc_low_rank);
+    check("mixed_q8_1", s.mixed_q8_1, c.hidden_size);
+    check("gdn_q8_1", s.gdn_q8_1, c.SsmValueDim());
+    check("ctx_q8_1", s.ctx_q8_1, c.AttentionQDim());
+    return failures;
   }
   static void RequireIdle(const Executor& exec) {
     for (const auto stream : {exec.stream_, exec.side_stream_}) {
@@ -1416,7 +1446,9 @@ int main(int argc, char** argv) {
       argc == 2 && std::string_view(argv[1]) == "--invalid-router-only";
   const bool lazy_head =
       argc == 2 && std::string_view(argv[1]) == "--lazy-head-only";
-  const bool focused = graph_only || router_only;
+  const bool q8_rows_only =
+      argc == 2 && std::string_view(argv[1]) == "--q8-row-capacity-only";
+  const bool focused = graph_only || router_only || q8_rows_only;
   if (argc != 1 && !focused && !lazy_head)
     return 2;
   try {
@@ -1503,6 +1535,11 @@ int main(int argc, char** argv) {
         Throw("non-blocking executor", error);
       rocm::ExecutorTestAccess::RequireStreamFlags(*non_blocking, true);
     }
+    // Before any wide pass: a short buffer must not be written past.
+    if (rocm::ExecutorTestAccess::CheckQ8RowCapacity(*exec) != 0)
+      return 1;
+    if (q8_rows_only)
+      return 0;
     if (router_only) {
       InvalidRouterChecks(*exec, *model);
       rocm::ExecutorTestAccess::CheckPartialRoutes(*exec);

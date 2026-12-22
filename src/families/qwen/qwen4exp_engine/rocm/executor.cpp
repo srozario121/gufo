@@ -838,13 +838,12 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return Alloc<std::uint8_t>(
         a, qwen4exp_mmq_q8_1_bytes(q8_rows, static_cast<int>(k)), error_msg);
   };
-  // The fused mixer's rows (kFusedMixerRows).
+  // The fused mixer's rows (kFusedMixerRows), or a 9-16-row verification's:
+  // its unfused combine and SiLU write a Q8_1 row per verified token.
+  const int mixer_rows = std::max(static_cast<int>(kFusedMixerRows), q8_rows);
   const auto mixer_q8_1 = [&](std::size_t k) {
     return Alloc<std::uint8_t>(
-        a,
-        qwen4exp_mmq_q8_1_bytes(static_cast<int>(kFusedMixerRows),
-                                static_cast<int>(k)),
-        error_msg);
+        a, qwen4exp_mmq_q8_1_bytes(mixer_rows, static_cast<int>(k)), error_msg);
   };
   s.xn_q8_1 = mixer_q8_1(hc_dim);
   s.lo_q8_1 = mixer_q8_1(c.hc_low_rank);
