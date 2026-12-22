@@ -1290,6 +1290,38 @@ private:
                    std::span<PrefillCheckpoint* const> checkpoints = {},
                    bool embeddings_ready = false,
                    std::uint32_t head_mode = kHeadChainInline) const;
+  /// Trunk layer `il`'s mixer input: the residual mixed into s_.mixed.
+  bool MixerInput(const DeviceLayer& l, std::uint32_t il, std::uint32_t rows,
+                  bool normed, std::string* error_msg) const;
+  /// The layer from its mixer's output to its MoE output, both in
+  /// s_.block_out. `defer_epilogue` lets a decode pass leave the MoE epilogue
+  /// to the combine that follows.
+  bool FfnOutput(const DeviceLayer& l, std::uint32_t rows, bool defer_epilogue,
+                 std::string* error_msg) const;
+  /// The grouped norm layer `il + 1`'s mixer starts with, which layer `il`'s
+  /// last combine computes; null for the last layer and before a PLE layer.
+  [[nodiscard]] const float* NextNorm(std::uint32_t il) const;
+  struct PairLane;
+  /// Rows of the first batch of a TP=2 prompt pass of `tokens` rows from
+  /// `position`, or zero when the pass runs as one batch: the batches are
+  /// about equal, and the second starts where a following pass would.
+  [[nodiscard]] std::uint32_t PairLead(std::uint32_t position,
+                                       std::uint32_t tokens) const noexcept;
+  /// A prompt pass as two batches of `lead` and the remaining rows whose
+  /// layers alternate, so each batch's partial sums cross the link while the
+  /// other batch computes. Equals two passes of those rows, bit for bit.
+  /// Forward has validated the pass, staged its tokens and the first batch's
+  /// control, and started the n-gram read for all its rows.
+  bool ForwardPair(Session& session, std::span<const std::int32_t> tokens,
+                   std::uint32_t lead, std::uint32_t n_logits, float* logits,
+                   std::string* error_msg) const;
+  /// Runs the lane's parts up to the next sum it starts, or to the end.
+  bool AdvanceLane(Session& session, PairLane& lane,
+                   std::string* error_msg) const;
+  /// Finishes the lane's sum in flight and the layer it ends.
+  bool FinishLaneSum(PairLane& lane, std::string* error_msg) const;
+  void EnterLane(const PairLane& lane) const;
+  void LeaveLane(PairLane& lane) const;
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos, bool token,
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,
