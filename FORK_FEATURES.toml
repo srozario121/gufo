@@ -1,0 +1,44 @@
+# FORK_FEATURES.toml — forked-feature manifest for srozario121/gufo (standards/0009 FRK-01).
+#
+# The patch series live on the ai-sdlc/* branches; `main` is an upstream mirror
+# (ai-sdlc/FORK.md). Every entry is derived from branch diffs against the pinned
+# base (git diff v0.34.0..<branch>), ai-sdlc/FORK.md and ai-sdlc/todo/. A verify
+# command is given only where the fork documents how to run it (docs/TESTING.md
+# presets, ai-sdlc tooling); otherwise TODO for a human. `last_verified` stays
+# unset until a verify runs green on an update branch.
+
+[[feature]]
+id = "vocab-trim"
+summary = "Trimmed qwen38_flash_next output head (draft-head prefix/draft-set run-time options, full-head fallback tiers, counters), all default off; carried on ai-sdlc/v0.34.0-vocab-trim (re-port of item 185.4, built and GPU-checked 2026-11-16)"
+paths = ["src/models/qwen38_flash_next/head_trim.hpp", "src/models/qwen38_flash_next/engine.cpp", "src/models/qwen38_flash_next/engine.hpp", "src/models/qwen38_flash_next/runner.cpp", "src/models/qwen38_flash_next/kernels/rocm/", "src/families/qwen/draft_vocab/draft_vocab.hpp", "src/ext/text.hpp", "tests/models/qwen38_flash_next/head_trim_test.cpp", "tests/models/qwen38_flash_next/head_trim_ops_test.cpp"]
+verify = "nix develop -c cmake --build --preset gpu-test --target qwen38_flash_next_head_trim_test qwen38_flash_next_head_trim_ops_test && nix develop -c ctest --preset gpu-full -R '^qwen38_flash_next\\.head_trim(_ops)?$' --output-on-failure"
+
+[[feature]]
+id = "nbstream-executor"
+summary = "Executor compute streams created non-blocking (eager passes stop waiting on the legacy null stream), with explicit ordering of null-stream zero fills and the snapshot upload; carried on ai-sdlc/v0.34.0-vocab-trim-nbstream"
+paths = ["src/models/qwen38_flash_next/kernels/rocm/executor.cpp", "tests/models/qwen38_flash_next/wide_verification_test.cpp"]
+verify = "nix develop -c cmake --build --preset gpu-test --target qwen38_flash_next_wide_verification_test && nix develop -c ctest --preset gpu-full -R '^qwen38_flash_next\\.wide_verification$' --output-on-failure"
+
+[[feature]]
+id = "text-cache-retry-fix"
+summary = "A retry whose input is unchanged keeps its own tokens instead of re-aligning to an older live frontier; carried on ai-sdlc/v0.34.0 (2ae306194, not in upstream/main)"
+paths = ["src/cli/serve/component_text_cache.cpp", "src/cli/serve/component_text_cache.hpp", "tests/cli/component_text_cache_test.cpp"]
+verify = "TODO: human — confirm the CTest name registered for tests/cli/component_text_cache_test.cpp, run it with `nix develop -c ctest --preset cpu-test -R '^<that name>$' --output-on-failure`; it passing proves the unchanged-retry keeps its own tokens (per commit 2ae306194)"
+
+[[feature]]
+id = "runtime-image-build"
+summary = "ai-sdlc/build.sh builds the gufo-runtime fork image from the patch branch in the pinned Nix container, refusing dirty trees, merges and re-pointed bases; tooling branch ai-sdlc/tooling"
+paths = ["ai-sdlc/build.sh", "ai-sdlc/build.conf"]
+verify = "GF_DRY_RUN=1 ai-sdlc/build.sh (ai-sdlc/FORK.md: runs every refusal check and prints the exact docker run; exit 0 with the docker run printed proves the branch still builds; equivalence with stock rests on the greedy fixed-prompt check, not image bytes)"
+
+[[feature]]
+id = "leakcheck-pre-push"
+summary = "Pre-push leak gate: ai-sdlc/leakcheck.sh plus the install-hooks pre-push hook block private deployment content from leaving the fork; tooling branch ai-sdlc/tooling"
+paths = ["ai-sdlc/leakcheck.sh", "ai-sdlc/install-hooks.sh", "ai-sdlc/hooks"]
+verify = "ai-sdlc/install-hooks.sh --check && ai-sdlc/leakcheck.sh --range <base>..<branch pushed> (ai-sdlc/FORK.md push checklist; both exiting clean proves no held-out ids, keys, home paths or .env content is pushed)"
+
+[[feature]]
+id = "fork-todo-index"
+summary = "Fork-local planning items under ai-sdlc/todo with a generated TODO.md index kept in sync; tooling branch ai-sdlc/tooling"
+paths = ["ai-sdlc/todo/", "ai-sdlc/TODO.md", "ai-sdlc/check_todo.sh", "ai-sdlc/gen_todo_index.sh"]
+verify = "make -C ai-sdlc check-todo (ai-sdlc/Makefile: validates item front matter, ids, depends_on and index drift; exit 0 proves no drift)"
