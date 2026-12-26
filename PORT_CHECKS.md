@@ -1,4 +1,37 @@
-# PORT_CHECKS: the fork's served line on v0.44.0 (branch ai-sdlc/v0.44.0-port)
+# PORT_CHECKS: the fork's served line on v0.45.0 (branch ai-sdlc/v0.45.0-port)
+
+Base v0.45.0 (3b440f244). Source: the fifteen commits of the public v0.44.0 port
+(6162ae2b8..1e072ec8c), replayed on 2026-12-26. FORK_FEATURES.toml lists what is carried.
+
+| v0.44.0 port commit | Here |
+|---|---|
+| b9cb947a3 cache retention, 6f43b908a its test | carried unchanged |
+| 213a42a94 non-blocking streams | carried; upstream removed the prefetch and step-prefetch streams, so two streams are switched, not four |
+| b72383b5c drafter timing | carried |
+| 853161fa6 draft limit 14 | carried without `--mtp-draft-vocab-prefix/-set`; the launch half moved to upstream's C++ host of the Rust launch |
+| a8ec3c095 wide16, b6b62474a, 1e072ec8c | carried |
+| 785a38bf8 WideCopyAllowed | carried: v0.45.0 has no such rule in PrepareDecode |
+| 987a02f18, 563e97711 trimmed heads | **dropped**: not served since 2026-12-23, and they read the head layout #2277 and #2366 rewrite |
+| c7ae40be4, 235587d30, 4ccdd7313 | dropped: formatting and repairs of the older replays |
+| cbd832021 (#2317) | dropped: in v0.45.0 as 1349fdae0 |
+
+## Choices a reviewer should check
+
+- **Screened head.** #2366 screens at most eight rows (kScreenRows). A 9-16-row pass scores
+  the full head, so a chain past seven drafts does not get that gain.
+- **Survival rule.** SkipsDraft and GateStops now also stop chains past seven drafts. They
+  do not price the step from eight to nine rows.
+- **YaRN level.** level_rows() caps the longer chains too, so a chain never crosses a level.
+- **Grouped routing and split launches** (#2366, #2426) are keyed to at most eight rows, so a
+  9-16-row pass keeps the older routes. Read, not run.
+- **Cancellation.** #2383 fails a cancelled ForwardWide. The one-pass route is not a batched
+  pass and has no cancellation point between layers.
+- **#2353 beside the last-copy rule.** Its returns_memory test sits inside `eligible`, which
+  our two extra selections also call.
+
+---
+
+# Record of the v0.44.0 port: the fork's served line on v0.44.0 (branch ai-sdlc/v0.44.0-port)
 
 Base v0.44.0 (6162ae2b8). Source: the 53 commits of v0.41.0..95c11f34d, replayed as nine
 contiguous squashes, then upstream #2317 (1349fdae0). Done 2026-12-21 with git and text

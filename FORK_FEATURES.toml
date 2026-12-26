@@ -1,0 +1,59 @@
+# Features this fork carries on top of upstream (ops standard 0009, FRK-01).
+# Branch ai-sdlc/v0.45.0-port, base v0.45.0 (3b440f244). Checked against the
+# fifteen commits of the v0.44.0 port on 2026-12-26. `last_verified` stays
+# unset until the verify command has run green on this branch.
+#
+# Dropped since the previous list (e934d6af9): vocab-trim (no longer served
+# since 2026-12-23 and not carried onto v0.45.0) and text-cache-retry-fix (none
+# of the fifteen commits carries it). The three tooling features live on the
+# branch ai-sdlc/tooling, not here, and are listed with that note.
+
+[[feature]]
+id = "cache-last-copy-retention"
+summary = "Under byte pressure a long conversation's last checkpoint outlives other conversations' covered records and this turn's own edit boundaries (items 94.18, 94.19); acquire and retention log lines name the checkpoint"
+paths = ["src/runtime/cache/retention.cpp", "src/serving/text/component_text_cache.cpp", "src/serving/text/component_cache_support.hpp", "tests/runtime/cache/retention_test.cpp"]
+verify = "nix develop -c cmake --build build/cpu-test --target cache_retention_test && nix develop -c ctest --test-dir build/cpu-test -R '^cache_retention_test$' --no-tests=error --output-on-failure"
+
+[[feature]]
+id = "nbstream-executor"
+summary = "Flash-Next's executor streams are created non-blocking, so passes stop waiting on the null stream (item 94.12); off for every other model (ModelTraits::non_blocking_compute_streams)"
+paths = ["src/families/qwen/qwen4exp_engine/rocm/executor.cpp", "src/families/qwen/qwen4exp_engine/rocm/executor.hpp", "src/families/qwen/qwen4exp_model/model_traits.hpp", "tests/families/qwen/qwen4exp/wide_verification_test.cpp"]
+verify = "nix develop -c cmake --build build/gpu-test --target qwen4exp_wide_verification_test && nix develop -c ctest --test-dir build/gpu-test -R '^qwen4exp\\.wide_verification$' --no-tests=error --output-on-failure"
+
+[[feature]]
+id = "drafter-timing-log"
+summary = "draft_ms, verify_ms and drafter on the completed-request log line for Flash-Next (item 254.8); absent for other models"
+paths = ["src/serving/text/generation_metrics.hpp", "src/serving/text/text_generation_backend.hpp", "src/serving/text/text_generation_scheduler.cpp", "src/ext/text.hpp", "tests/serving/api/openai_chat_test.cpp"]
+verify = "nix develop -c cmake --build build/cpu-test --target openai_chat_test && nix develop -c ctest --test-dir build/cpu-test -R '^openai_chat_test$' --no-tests=error --output-on-failure"
+
+[[feature]]
+id = "draft-limit-14"
+summary = "serve llm --draft-tokens sets Flash-Next's MTP limit, 1 to 14 (upstream: fixed at 7, option ignored); at 7 or less every decision is upstream's. Includes the draft-cap guard on wide copies"
+paths = ["src/families/qwen/qwen4exp_engine/mtp_policy.hpp", "src/families/qwen/qwen4exp_engine/engine.cpp", "src/families/qwen/qwen4exp_engine/rollback_rows.hpp", "src/serving/text/launch/", "src/cli/dispatch/src/serve/text.rs", "tests/families/qwen/qwen4exp/upstream_mtp_policy.hpp", "src/models/qwen38_flash_next/tests/mtp_depth_test.cpp"]
+verify = "nix develop -c cmake --build build/cpu-test --target qwen38_flash_next_mtp_depth_test qwen4_35b_a3b_fork_defaults_test && nix develop -c ctest --test-dir build/cpu-test -R '^(qwen38_flash_next\\.mtp_depth|qwen4_35b_a3b\\.fork_defaults)$' --no-tests=error --output-on-failure"
+flag = "--draft-tokens 7"
+
+[[feature]]
+id = "wide16-verification"
+summary = "Flash-Next verifies 9 to 16 rows in one Forward pass instead of eight-row segments, with GUFO_DISABLE_* decode switches"
+paths = ["src/families/qwen/qwen4exp_engine/decode_switches.hpp", "src/families/qwen/qwen4exp_engine/rocm/executor_passes.cpp", "src/families/qwen/qwen4exp_engine/rocm/executor.cpp", "tests/families/qwen/qwen4exp/wide_verification_test.cpp", "src/models/qwen38_flash_next/tests/decode_switches_test.cpp"]
+verify = "nix develop -c cmake --build build/gpu-test --target qwen4exp_wide_verification_test && nix develop -c ctest --test-dir build/gpu-test -R '^qwen4exp\\.(wide_verification|wide_verification_wide16_off|q8_row_capacity)$' --no-tests=error --output-on-failure"
+flag = "GUFO_DISABLE_WIDE16=1"
+
+[[feature]]
+id = "runtime-image-build"
+summary = "Builds the gufo-runtime fork image in the pinned Nix container and refuses dirty trees, merges and re-pointed bases. Lives on the branch ai-sdlc/tooling"
+paths = ["ai-sdlc/build.sh", "ai-sdlc/build.conf"]
+verify = "git switch ai-sdlc/tooling && GF_DRY_RUN=1 ai-sdlc/build.sh"
+
+[[feature]]
+id = "leakcheck-pre-push"
+summary = "Pre-push gate that keeps private deployment content out of the public fork. Lives on the branch ai-sdlc/tooling"
+paths = ["ai-sdlc/leakcheck.sh", "ai-sdlc/install-hooks.sh", "ai-sdlc/hooks"]
+verify = "git switch ai-sdlc/tooling && ai-sdlc/install-hooks.sh --check && ai-sdlc/leakcheck.sh --range v0.45.0..ai-sdlc/v0.45.0-port"
+
+[[feature]]
+id = "fork-todo-index"
+summary = "Fork-local planning items with a generated index. Lives on the branch ai-sdlc/tooling"
+paths = ["ai-sdlc/todo/", "ai-sdlc/TODO.md", "ai-sdlc/check_todo.sh", "ai-sdlc/gen_todo_index.sh"]
+verify = "git switch ai-sdlc/tooling && make -C ai-sdlc check-todo"
