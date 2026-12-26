@@ -36,8 +36,8 @@
 
 #include "src/families/qwen/qwen4exp_engine/decode_switches.hpp"
 #include "src/families/qwen/qwen4exp_engine/engine.hpp"
-#include "tests/models/qwen38_flash_next/flash_next_options.hpp"
-#include "tests/models/qwen38_flash_next/mtp_replay.hpp"
+#include "src/models/qwen38_flash_next/tests/flash_next_options.hpp"
+#include "src/models/qwen38_flash_next/tests/mtp_replay.hpp"
 
 namespace qfn = gufo::models::qwen4exp;
 namespace sampling = gufo::sampling;

@@ -579,7 +579,7 @@ and used overlap layouts. The outputs are exact either way
 
 ### Qwen3.8 Flash-Next non-blocking compute streams
 
-The shared qwen4exp executor's `stream_`, `side_stream_` and `prefetch_stream_`
+The shared qwen4exp executor's `stream_` and `side_stream_`
 (`src/families/qwen/qwen4exp_engine/rocm/executor.cpp`, `Executor::Create`)
 are `hipStreamNonBlocking` when the model's traits ask for it
 (`ModelTraits::non_blocking_compute_streams`, `Executor::Options::non_blocking_streams`).

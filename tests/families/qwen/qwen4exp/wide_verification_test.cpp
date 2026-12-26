@@ -289,8 +289,7 @@ struct ExecutorTestAccess {
   /// makes every launch wait on the legacy null stream's last command
   /// (hip::Device::WaitActiveStreams); upstream's default is blocking.
   static void RequireStreamFlags(const Executor& exec, bool non_blocking) {
-    for (const auto stream :
-         {exec.stream_, exec.side_stream_, exec.prefetch_stream_}) {
+    for (const auto stream : {exec.stream_, exec.side_stream_}) {
       unsigned int flags = 0;
       if (stream == nullptr || hipStreamGetFlags(stream, &flags) != hipSuccess)
         throw std::runtime_error("executor stream flags unavailable");
