@@ -166,7 +166,7 @@ if (ENGINE_ENABLE_HIP)
   add_test(NAME qwen38_flash_next.decode_switch_session
     COMMAND qwen38_flash_next_decode_switch_session_test)
   set_tests_properties(qwen38_flash_next.decode_switch_session PROPERTIES
-    LABELS "qwen38_flash_next;hip;gpu;rdna35;external-model"
+    LABELS "qwen38-flash-next;hip;gpu;rdna35;external-model"
     SKIP_RETURN_CODE 77
     RUN_SERIAL TRUE
     TIMEOUT 1800)
