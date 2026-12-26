@@ -1671,10 +1671,10 @@ defaults:
   | [INFO] [sampling] event=defaults thinking=auto temperature=0 top_k=0 top_p=1 min_p=0 min_keep=0 seed=-1 repeat_penalty=1 repeat_last_n=64 frequency_penalty=0 presence_penalty=0
   | [INFO] [loader] event=load_completed kind=text elapsed_ms=N monotonic_us=N model=fake-model sessions=1 context_tokens=4096 speculative=off draft_limit=7 disk_cache=off rss_mib=N host_available_mib=N
   | [INFO] [cache] schema=component-cache-v1 event=acquire reuse=none selected_tokens=0 restored_bytes=0 remapped_bytes=0 checkpoint=0 selection_reason=6
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=1 purpose=2 rank=3 unique_bytes_freed=0 ledger_bytes=69011
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=9 purpose=2 rank=0 unique_bytes_freed=0 ledger_bytes=73317
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=1 purpose=2 rank=2 unique_bytes_freed=1409 ledger_bytes=57051
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=9 purpose=2 rank=0 unique_bytes_freed=3569 ledger_bytes=53482
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=1 purpose=2 rank=3 unique_bytes_freed=0 ledger_bytes=69071 checkpoint=2
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=9 purpose=2 rank=0 unique_bytes_freed=0 ledger_bytes=73417 checkpoint=3
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=1 purpose=2 rank=2 unique_bytes_freed=1429 ledger_bytes=57111 checkpoint=2
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=9 purpose=2 rank=0 unique_bytes_freed=3589 ledger_bytes=53522 checkpoint=3
   serves
   runner: model=<base>/model.gguf reader=1 context=0 sessions=1 yarn=0 mmproj=''
   draft: disabled off=0 model='' max=7 min=1 policy='' dflash=0
@@ -1755,10 +1755,10 @@ no queue:
   | [INFO] [sampling] event=defaults thinking=auto temperature=0 top_k=0 top_p=1 min_p=0 min_keep=0 seed=-1 repeat_penalty=1 repeat_last_n=64 frequency_penalty=0 presence_penalty=0
   | [INFO] [loader] event=load_completed kind=text elapsed_ms=N monotonic_us=N model=fake-model sessions=1 context_tokens=4096 speculative=off draft_limit=7 disk_cache=off rss_mib=N host_available_mib=N
   | [INFO] [cache] schema=component-cache-v1 event=acquire reuse=none selected_tokens=0 restored_bytes=0 remapped_bytes=0 checkpoint=0 selection_reason=6
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=1 purpose=2 rank=3 unique_bytes_freed=0 ledger_bytes=69011
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=9 purpose=2 rank=0 unique_bytes_freed=0 ledger_bytes=73317
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=1 purpose=2 rank=2 unique_bytes_freed=1409 ledger_bytes=57051
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=9 purpose=2 rank=0 unique_bytes_freed=3569 ledger_bytes=53482
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=1 purpose=2 rank=3 unique_bytes_freed=0 ledger_bytes=69071 checkpoint=15
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=9 purpose=2 rank=0 unique_bytes_freed=0 ledger_bytes=73417 checkpoint=16
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=1 purpose=2 rank=2 unique_bytes_freed=1429 ledger_bytes=57111 checkpoint=15
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=9 purpose=2 rank=0 unique_bytes_freed=3589 ledger_bytes=53522 checkpoint=16
   serves
   runner: model=<base>/model.gguf reader=1 context=0 sessions=1 yarn=0 mmproj=''
   draft: disabled off=0 model='' max=7 min=1 policy='' dflash=0
@@ -1780,14 +1780,14 @@ a client's queue:
   | [INFO] [sampling] event=defaults thinking=auto temperature=0 top_k=0 top_p=1 min_p=0 min_keep=0 seed=-1 repeat_penalty=1 repeat_last_n=64 frequency_penalty=0 presence_penalty=0
   | [INFO] [loader] event=load_completed kind=text elapsed_ms=N monotonic_us=N model=fake-model sessions=1 context_tokens=4096 speculative=off draft_limit=7 disk_cache=off rss_mib=N host_available_mib=N
   | [INFO] [cache] schema=component-cache-v1 event=acquire reuse=none selected_tokens=0 restored_bytes=0 remapped_bytes=0 checkpoint=0 selection_reason=6
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=1 purpose=2 rank=3 unique_bytes_freed=0 ledger_bytes=69011
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=9 purpose=2 rank=0 unique_bytes_freed=0 ledger_bytes=73317
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=3 reason=8 tokens=1 purpose=2 rank=2 unique_bytes_freed=0 ledger_bytes=73140
-  | [INFO] [cache] schema=component-cache-v1 event=acquire reuse=ram selected_tokens=1 restored_bytes=40 remapped_bytes=0
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=3 tokens=9 purpose=2 rank=0 unique_bytes_freed=1945 ledger_bytes=74917
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=9 purpose=2 rank=0 unique_bytes_freed=0 ledger_bytes=74917
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=1 purpose=2 rank=2 unique_bytes_freed=1409 ledger_bytes=57051
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=9 purpose=2 rank=0 unique_bytes_freed=3569 ledger_bytes=53482
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=1 purpose=2 rank=3 unique_bytes_freed=0 ledger_bytes=69071 checkpoint=22
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=9 purpose=2 rank=0 unique_bytes_freed=0 ledger_bytes=73417 checkpoint=23
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=3 reason=8 tokens=1 purpose=2 rank=2 unique_bytes_freed=0 ledger_bytes=73220 checkpoint=22
+  | [INFO] [cache] schema=component-cache-v1 event=acquire reuse=ram selected_tokens=1 restored_bytes=40 remapped_bytes=0 checkpoint=22 selection_reason=1
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=3 tokens=9 purpose=2 rank=0 unique_bytes_freed=1965 ledger_bytes=75017 checkpoint=23
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=9 purpose=2 rank=0 unique_bytes_freed=0 ledger_bytes=75017 checkpoint=28
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=1 purpose=2 rank=2 unique_bytes_freed=1429 ledger_bytes=57111 checkpoint=22
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=9 purpose=2 rank=0 unique_bytes_freed=3589 ledger_bytes=53522 checkpoint=28
   serves
   runner: model=<base>/model.gguf reader=1 context=0 sessions=1 yarn=0 mmproj=''
   draft: disabled off=0 model='' max=7 min=1 policy='' dflash=0
@@ -1830,11 +1830,11 @@ progress:
   | [INFO] [loader] event=load_completed kind=text elapsed_ms=N monotonic_us=N model=fake-model sessions=1 context_tokens=4096 speculative=off draft_limit=7 disk_cache=off rss_mib=N host_available_mib=N
   | [INFO] [cache] schema=component-cache-v1 event=acquire reuse=none selected_tokens=0 restored_bytes=0 remapped_bytes=0 checkpoint=0 selection_reason=6
   | [INFO] [progress] request=1 phase=prefill tokens=1/1 percentage=100.0 chunk_tps=N avg_tps=N
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=1 purpose=2 rank=3 unique_bytes_freed=0 ledger_bytes=69011
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=1 purpose=2 rank=3 unique_bytes_freed=0 ledger_bytes=69071 checkpoint=36
   | [INFO] [progress] request=1 phase=decode tokens=8/8 percentage=100.0 chunk_tps=N avg_tps=N
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=9 purpose=2 rank=0 unique_bytes_freed=0 ledger_bytes=73317
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=1 purpose=2 rank=2 unique_bytes_freed=1409 ledger_bytes=57051
-  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=9 purpose=2 rank=0 unique_bytes_freed=3569 ledger_bytes=53482
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=0 reason=0 tokens=9 purpose=2 rank=0 unique_bytes_freed=0 ledger_bytes=73417 checkpoint=37
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=1 purpose=2 rank=2 unique_bytes_freed=1429 ledger_bytes=57111 checkpoint=36
+  | [INFO] [cache] schema=component-cache-v1 event=retention action=2 reason=9 tokens=9 purpose=2 rank=0 unique_bytes_freed=3589 ledger_bytes=53522 checkpoint=37
   serves
   runner: model=<base>/model.gguf reader=1 context=0 sessions=1 yarn=0 mmproj=''
   draft: disabled off=0 model='' max=7 min=1 policy='' dflash=0
