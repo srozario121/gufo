@@ -722,11 +722,11 @@ plain:
 every option:
   | [INFO] [gpu] event=queue_budget ...
   | [WARN] [scheduling] event=deprecated_option option=--prefill-chunk action=ignored reason=layered_prefill
-  | [WARN] [speculative] event=deprecated_option option=--draft-tokens action=ignored reason=model_owned
   | [WARN] [speculative] event=deprecated_option option=--min-draft-tokens action=ignored reason=model_owned
   | [WARN] [speculative] event=deprecated_option option=--draft-policy action=ignored reason=model_owned
   | [WARN] [trace] event=trace_enabled path=<base>/trace.jsonl content=prompts,generated_text,replies
   | [INFO] [loader] event=load_started kind=text artifact=<base>/model.gguf rss_mib=N host_available_mib=N
+  | [WARN] [speculative] event=deprecated_option option=--draft-tokens action=ignored reason=model_owned
   | [INFO] [loader] event=load_phase phase=sessions rss_mib=N host_available_mib=N
   | [INFO] [cache] schema=component-cache-v1 event=device_identity ...
   | [WARN] [cache] schema=component-cache-v1 event=option_ignored ...

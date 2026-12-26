@@ -2654,8 +2654,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
   if (D2Enabled())
     exec.ClearDflashFeatures(false);
   if (pending.chain.size() > exec.max_speculative() &&
-      pending.chain.size() <= exec.max_verify_rows(*session_) &&
-      MtpEnabled()) {
+      pending.chain.size() <= exec.max_verify_rows(*session_) && MtpEnabled()) {
     // A wide copy or an MTP chain of 9-16 rows: one Forward pass (item 94),
     // with ForwardWide's segments and rows. max_verify_rows() is
     // max_speculative() without Options::wide16_verification, so only
@@ -2663,10 +2662,10 @@ bool Session::DecodeStep(std::size_t max_tokens,
     if (!pending.gpu_verification)
       verify_logits_.resize(std::max(
           verify_logits_.size(), pending.chain.size() * model_->VocabSize()));
-    if (!exec.Forward(*session_, pending.chain, pending.chain.size(),
-                      pending.gpu_verification ? nullptr
-                                               : verify_logits_.data(),
-                      rocm::Executor::ForwardMode::kVerify, error_msg))
+    if (!exec.Forward(
+            *session_, pending.chain, pending.chain.size(),
+            pending.gpu_verification ? nullptr : verify_logits_.data(),
+            rocm::Executor::ForwardMode::kVerify, error_msg))
       return false;
   } else if (pending.chain.size() > exec.max_verify()) {
     // A wide copy, or an MTP chain past max_verify_rows() (PrepareDecode).

@@ -828,8 +828,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   for (void*& slot : s.x_q8) {
     slot = Alloc<std::uint8_t>(
         a,
-        qwen4exp_mmq_q8_1_bytes(q8_rows,
-                                static_cast<int>(model.max_q8_cols())),
+        qwen4exp_mmq_q8_1_bytes(q8_rows, static_cast<int>(model.max_q8_cols())),
         error_msg);
   }
   s.head_q8 = Alloc<std::uint8_t>(
@@ -953,9 +952,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // A prefill pass's head also takes its checkpoints' last rows.
   // A 9-16-row verification keeps every row's logits on the device; the
   // host copy takes them in pieces of max_logit_rows (Forward).
-  s.logits = f32(
-      static_cast<std::size_t>(std::max(e->HeadRowCapacity(), e->verify_rows_)) *
-      c.vocab_size);
+  s.logits = f32(static_cast<std::size_t>(
+                     std::max(e->HeadRowCapacity(), e->verify_rows_)) *
+                 c.vocab_size);
   {
     void* control = nullptr;
     void* tokens = nullptr;
@@ -1826,8 +1825,7 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
                               std::string* error_msg) const {
   if (depth <= session.rollback_depth_)
     return true;
-  if (!RollbackDepthAllowed(depth, options_.max_verify,
-                            session.spec_tokens_)) {
+  if (!RollbackDepthAllowed(depth, options_.max_verify, session.spec_tokens_)) {
     AssignError(error_msg, "invalid rollback allocation depth");
     return false;
   }

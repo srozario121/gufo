@@ -865,11 +865,11 @@ void CheckVectorGrouping(VectorShape shape) {
         throw std::runtime_error("paired reference projection failed");
       const auto reference_b = check_output(paired_scalar, tokens);
       const auto widths =
-          down ? std::vector{2,   3,   4,   7,   8,   10,  20,  21,  30,
-                             40,  79,  80,  90,  100, 110, 120, 130, 140,
-                             150, 160, 319, 640}
-               : std::vector{2,  3,  4,  7,  8,  9,  10, 11, 12,
-                             13, 14, 15, 16, 31, 32, 33, 64};
+          down
+              ? std::vector{2,  3,  4,   7,   8,   10,  20,  21,  30,  40,  79,
+                            80, 90, 100, 110, 120, 130, 140, 150, 160, 319, 640}
+              : std::vector{2,  3,  4,  7,  8,  9,  10, 11, 12,
+                            13, 14, 15, 16, 31, 32, 33, 64};
       for (int n : widths) {
         if (n > tokens)
           break;
@@ -916,8 +916,8 @@ void CheckVectorGrouping(VectorShape shape) {
         const auto gated_reference = Download(scalar, dirty.size());
         const auto gated_widths =
             !down && !narrow && formats[f] == q::WeightType::kQ4_K
-                ? std::vector{1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
-                              12, 13, 14, 15, 16, 31, 32, 33, 64}
+                ? std::vector{1,  2,  3,  4,  5,  6,  7,  8,  9,  10,
+                              11, 12, 13, 14, 15, 16, 31, 32, 33, 64}
                 : std::vector{1, 2, 3, 4, 5, 6, 7, 8};
         for (int n : gated_widths) {
           CheckHip(hipMemcpy(batch, dirty.data(), dirty.size() * sizeof(float),
@@ -1028,8 +1028,8 @@ void CheckGatedDecodeShape(bool shared_experts = false) {
     std::vector<std::int32_t> ids(tokens * used);
     for (int t = 0; t < tokens; ++t)
       for (int j = 0; j < used; ++j)
-        ids[t * used + j] = shared_experts ? (j * 3 + 1) % experts
-                                           : (t * 3 + j * 7) % experts;
+        ids[t * used + j] =
+            shared_experts ? (j * 3 + 1) % experts : (t * 3 + j * 7) % experts;
     ids[1] = -1;
     ids[2] = ids[0];
     auto* wa = Upload(a.packed);
@@ -1057,9 +1057,9 @@ void CheckGatedDecodeShape(bool shared_experts = false) {
       if (n == 1 && !preq)
         continue;
       CheckHip(hipMemset(batch, 0xA5, count * sizeof(float)), "gated poison");
-      if (preq ? qwen4exp_mmq_moe_gated_vec_preq(
-                     static_cast<int>(type), wa, wb, dq, di, batch, rows, cols,
-                     n, experts, used, nullptr)
+      if (preq ? qwen4exp_mmq_moe_gated_vec_preq(static_cast<int>(type), wa, wb,
+                                                 dq, di, batch, rows, cols, n,
+                                                 experts, used, nullptr)
                : qwen4exp_mmq_moe_gated_vec(static_cast<int>(type), wa, wb, dx,
                                             di, batch, rows, cols, n, experts,
                                             used, nullptr))
@@ -1074,9 +1074,9 @@ void CheckGatedDecodeShape(bool shared_experts = false) {
         throw std::runtime_error(
             std::string(
                 "gated decode shape differs from single-token launches: ") +
-            TypeName(type) + " n=" + std::to_string(n) +
-            (preq ? " preq" : "") + (shared_experts ? " shared" : "") +
-            " first index " + std::to_string(i));
+            TypeName(type) + " n=" + std::to_string(n) + (preq ? " preq" : "") +
+            (shared_experts ? " shared" : "") + " first index " +
+            std::to_string(i));
       }
     }
     std::cout << TypeName(type) << " gated 640x2560 top-10"

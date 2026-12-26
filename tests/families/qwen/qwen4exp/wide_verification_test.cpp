@@ -584,10 +584,10 @@ void WideGraphChecks(const Executor& exec) {
         if (!exec.Forward(*replay, tokens, width, actual.data(),
                           Executor::ForwardMode::kVerify, &error))
           Throw("wide graph candidate", error);
-        RequireExact(expected, actual,
-                     "wide eager/replay logits differ: width=" +
-                         std::to_string(width) +
-                         " pass=" + std::to_string(pass));
+        RequireExact(
+            expected, actual,
+            "wide eager/replay logits differ: width=" + std::to_string(width) +
+                " pass=" + std::to_string(pass));
         const auto count = Access::Graphs(*replay);
         if ((pass == 0 && count != 0) || (pass == 1 && count == 0) ||
             (pass > 1 && count != graphs))
@@ -1459,8 +1459,8 @@ int main(int argc, char** argv) {
       argc == 2 && std::string_view(argv[1]).starts_with(rank_experts);
   const bool q8_rows_only =
       argc == 2 && std::string_view(argv[1]) == "--q8-row-capacity-only";
-  const bool focused = graph_only || router_only || cancel_only ||
-                       experts_only || q8_rows_only;
+  const bool focused =
+      graph_only || router_only || cancel_only || experts_only || q8_rows_only;
   if (argc != 1 && !focused)
     return 2;
   try {

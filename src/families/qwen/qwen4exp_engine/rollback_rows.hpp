@@ -31,8 +31,8 @@ static_assert(std::size(RollbackRows{}.rows) + 1 == 8,
 
 /// Whether a session may grow its rollback rows to `depth` (EnsureRollback):
 /// fewer rows than the longest kVerify batch (Executor::max_verify, which
-/// grammar rows reach without a drafter), within RollbackRows, and no speculative
-/// batch pending.
+/// grammar rows reach without a drafter), within RollbackRows, and no
+/// speculative batch pending.
 [[nodiscard]] constexpr bool RollbackDepthAllowed(
     std::uint32_t depth, std::uint32_t max_verify,
     std::uint32_t pending_spec_tokens) noexcept {

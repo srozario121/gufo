@@ -348,6 +348,14 @@ bool TextLaunch::Load(const ext::ParsedOptions& provider_options,
                 static_cast<std::uint32_t>(std::min<std::size_t>(
                     config_.draft_tokens,
                     std::numeric_limits<std::uint32_t>::max()));
+            Logger::Info("speculative",
+                         "event=draft_tokens option=--draft-tokens "
+                         "action=honoured_for=flash-next-q4 value=" +
+                             std::to_string(config_.draft_tokens));
+          } else if (config_.draft_tokens_given) {
+            Logger::Warn("speculative",
+                         "event=deprecated_option option=--draft-tokens "
+                         "action=ignored reason=model_owned");
           }
           ApplySpeculativeSettings(
               ResolveSpeculativeSettings(provider, speculative_backend_, flags),
@@ -467,11 +475,6 @@ std::optional<ServeResult> TextLaunch::Run() {
       .tp_gid_index = config_.tp_gid_index.value_or(0),
       .tp_options_given = config_.tp_options_given,
   };
-  if (config_.draft_tokens_given)
-    Logger::Info("speculative",
-                 "event=draft_tokens option=--draft-tokens "
-                 "action=honoured_for=flash-next-q4 value=" +
-                     std::to_string(config_.draft_tokens));
   const GufoServeHost serve = serve_host_.host();
   const GufoTextHost text = host();
   std::int32_t exit_code = 0;

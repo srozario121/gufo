@@ -481,8 +481,8 @@ void CheckFusedDecodeMixer(std::uint32_t tokens, bool with_inject,
   const auto fused = [&](const q::HcFusedMix& m, hipStream_t stream) {
     constexpr std::uint32_t kPiece = 8;
     if (tokens <= kPiece)
-      return q::testing::OpsForHidden(kHidden).hc_mix_q8_fused(
-          d_state.get(), m, tokens, stream);
+      return q::testing::OpsForHidden(kHidden).hc_mix_q8_fused(d_state.get(), m,
+                                                               tokens, stream);
     if (with_moe)
       return false;
     for (std::uint32_t first = 0; first < tokens; first += kPiece) {
@@ -498,8 +498,9 @@ void CheckFusedDecodeMixer(std::uint32_t tokens, bool with_inject,
       piece.lo_q8 = static_cast<std::uint8_t*>(m.lo_q8) +
                     qwen4exp_mmq_q8_1_bytes(static_cast<int>(first), lo_cols);
       piece.mixed = m.mixed + t * kHidden;
-      piece.mixed_q8 = static_cast<std::uint8_t*>(m.mixed_q8) +
-                       qwen4exp_mmq_q8_1_bytes(static_cast<int>(first), kHidden);
+      piece.mixed_q8 =
+          static_cast<std::uint8_t*>(m.mixed_q8) +
+          qwen4exp_mmq_q8_1_bytes(static_cast<int>(first), kHidden);
       if (m.inject_out != nullptr)
         piece.inject_out = m.inject_out + t * kStreams * parts;
       if (!q::testing::OpsForHidden(kHidden).hc_mix_q8_fused(

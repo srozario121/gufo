@@ -5,7 +5,7 @@
 #
 # Dropped since the previous list (e934d6af9): vocab-trim (no longer served
 # since 2026-12-23 and not carried onto v0.45.0) and text-cache-retry-fix (none
-# of the fifteen commits carries it). The three tooling features live on the
+# of the fifteen commits carries it; v0.45.0 has the same fix). The three tooling features live on the
 # branch ai-sdlc/tooling, not here, and are listed with that note.
 
 [[feature]]
