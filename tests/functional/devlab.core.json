@@ -341,6 +341,7 @@
         ".gitignore",
         ".release-please-manifest.json",
         "release-please-config.json",
+        "FORK_FEATURES.toml",
         "rustfmt.toml",
         "vcpkg.json",
         ".github/ISSUE_TEMPLATE/**",
